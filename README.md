@@ -1,53 +1,65 @@
-# AutoResearch v0.1
+# AutoResearch v0.2
 
-把研究问题写成 Markdown，Codex 提出假设和实验，Docker 执行脚本，研究员根据结果选择下一步，独立会话评审结论。支持单台 Linux 服务器上多个项目轮转，适合能用 Python 3.12 标准库和自行构造的数据验证的 CPU 问题。
+在一台 Linux 服务器上把研究方向交给 Codex。研究员可以查阅论文与文档、下载公开项目和数据、安装依赖、编辑多文件工程、调试和提交异步实验。每次决策开启新会话，通过项目目录、研究笔记和实验档案接续。独立评审可以要求补测、暂时搁置或接受结论。
 
-## 开始
+## 启动
 
-在专用账户下安装 uv、Docker 和已登录的 Codex CLI。执行以下命令时工作目录为仓库根目录。服务器已安装 Python 3.12 时可直接使用系统解释器。
+使用专用账户，准备 Python 3.12、uv、Docker 和已登录的 Codex CLI。验收使用 Codex 0.180.0。工作目录为仓库根目录。
 
 ```bash
 codex login status
 docker version
-uv sync --dev --python python3.12
-docker pull python:3.12-slim
-uv run python src/main.py examples/topk.md --turns 2
-uv run python src/main.py examples/topk.md --turns 10
-cat .lab/topk/report.md
-```
-
-问题中写清成功标准、对照条件和限制，给研究员留出选择后续实验的空间。直接运行默认保存到 `.lab/<文件名去后缀>`，可用 `--project 路径` 指定独立目录。以上两次运行合计最多十轮。一次研究或评审会话占一轮，中断也计入，Docker 作业单独执行。继续研究使用原始问题和更高的总上限。接受或搁置后项目关闭，修改目标或重新研究使用新目录。
-
-## 常驻队列
-
-```bash
-uv run python src/main.py submit examples/topk.md --name selection --turns 10
+uv sync --dev
+docker build -t autoresearch:0.2 .
+uv run python src/main.py submit examples/co2.md --name forecast --turns 12
 uv run python src/main.py work --models 1 --jobs 2
 ```
 
-`work` 在前台监看 `.lab/projects/`，运行期间可继续提交。每个项目最多一个在途任务。模型和 Docker 并发上限分别由 `--models` 和 `--jobs` 控制，默认各 1。精细计时时建议只开一个实验槽。直接运行的项目独立于队列。
-
-另开终端管理项目。指导会追加到记录，下一次会话读取最近十条。暂停会阻止新派发，允许在途工作收尾。取消只针对指定作业，后续轮次仍可继续。
+`work` 前台运行，持续接收 `.lab/projects/` 下的新项目。另开终端使用以下命令。
 
 ```bash
 uv run python src/main.py status
-uv run python src/main.py pause selection
-uv run python src/main.py guide selection '请说明重复元素如何影响正确性检查。'
-uv run python src/main.py resume selection --turns 15
-# 需要取消时，从 status 复制当前 lab- 开头的作业 ID
-uv run python src/main.py cancel selection lab-替换为实际ID
-cat .lab/projects/selection/report.md
+uv run python src/main.py pause forecast
+uv run python src/main.py guide forecast '报告各年份的误差，解释改进是否依赖少数年份。'
+uv run python src/main.py resume forecast --turns 18 --seconds 7200
+cat .lab/projects/forecast/report.md
+cat .lab/projects/forecast/library/notebook.md
 ```
 
-长期部署可用服务管理器托管 `work`，指定仓库为工作目录，使用能找到 uv、Docker 和 Codex 的 PATH，并配置失败后重启。每个队列只允许一个控制器。SIGTERM 或 Ctrl+C 停止新派发并等待进行中的操作结束。一次性处理到空闲可用 `work --drain`。
+需要停止某个实验时，用 `cancel forecast 作业ID`，作业 ID 取自 `status`。暂停会阻止新派发，在途工作可收尾。指导在会话中到达时，旧决策留档，下一轮由研究员重新判断。搁置后可以补充指导并恢复。评审接受后项目结束，换目标或重新研究请用新项目名。
 
-## 证据与故障恢复
+也可直接运行 `uv run python src/main.py examples/co2.md --turns 12`，默认存到 `.lab/co2/`。指定 `--project 路径` 可独立运行。直接运行与常驻队列分别调度。使用原始问题和更高的总轮数即可续跑。
 
-- 每个项目有 `idea.md`、`state.db`、`report.md` 和 `run-N/`。按报告中的轮次查看模型日志、决策、脚本、镜像 ID、容器状态和输出。SQLite 保存轮次、指导、预算和控制器失败记录。保留整个目录，定期检查磁盘空间。
-- 每轮使用新的只读 Codex 会话，最长 900 秒。历史最多取最近 64 轮和约 96,000 字符。单次输出超过 24,000 字符时标记省略并保留首尾供诊断。送审要求上一轮实验成功且有两份完整可见、语法树不同的成功脚本。评审能看到主张，可接受、要求补测或搁置。研究和评审使用同一模型，接受表示会话评审通过。
-- Docker 使用无网络、无宿主挂载、只读根目录的非特权容器，限制 1 CPU、512 MiB 内存、64 个进程、64 MiB 临时目录、120 秒和 256 KiB 合并输出。脚本最多 45,000 字节。超限和非零退出会交回研究员。执行环境的镜像应保持稳定。
-- 重启同一条 `work` 命令即可恢复队列。在途模型调用记作中断，作业按原容器名和 ID 接管，结果入库后才移除容器。控制器停止时，已退出容器会保留到下次收集。请保留对应容器和本机 Docker 环境。
-- 模型协议或 Docker 出错时，查看 `status`、该轮 `agent.log` 和容器状态。修复后使用 `resume`，直接运行则重试原命令。已记录的容器失踪时会停止自动重跑，确认丢失后队列项目可按原 ID 取消并恢复。数据库不可读的项目需修复后重启控制器。
-- 研究内容和结果会传给模型。只读模型会话仍可能读取本机信息，使用无敏感数据的专用环境。私有任务、日志和数据均留在 `.lab/`。
+## 提供研究方向
 
-[开发与验收](docs/DEVELOPMENT.md) · [目标架构](docs/ARCHITECTURE.md) · [许可证](LICENSE)
+参考 [CO₂ 预测案例](examples/co2.md)。写清问题、证据要求、可用数据、不能提前查看的输入和结题条件。方法和技术路线可交给研究员。若希望先评审方案再进行确认实验，请在任务里写明。研究员遵循留出约定，控制器没有对数据分区实施物理隔离。
+
+| 资源 | 默认值 | 作用范围 |
+|---|---|---|
+| `--turns` | 10 | 累计顶层会话，含评审、中断和被新指导取代的轮次 |
+| `--cpus`、`--memory` | 2 核、4096 MiB | 每个开发、评审或实验容器 |
+| `--disk` | 16384 MiB | 项目目录，含环境、快照、临时实验副本和结果 |
+| `--seconds`、`--session` | 3600、1800 秒 | 每次实验和每次 Codex 会话 |
+| `--image` | `autoresearch:0.2` | 本机研究镜像，可基于仓库 Dockerfile 扩展 |
+| `work --models`、`--jobs` | 各 1 | 队列顶层会话和实验并发数 |
+
+项目资源参数可用于 `submit`、直接运行和 `resume`。改变配置后已提交的实验沿用冻结配置。每项目同时推进一项任务，异步实验不占用模型槽。原生子代理共享项目工具和容器，模型用量另计。轮次不能直接换算为费用。
+
+磁盘按目录表观大小定期检查，超过预算会终止或拒绝执行。写入突发、快照复制和控制器离线时可能超额。需要硬限制时用带配额的文件系统。每次交互 Shell 最长 180 秒，长计算通过正式实验提交。实验控制台合并输出上限 2 MiB，详细结果可写到 `/results`。
+
+## 工作区与证据
+
+- `work/` 是研究员长期工程。开发容器提供 Bash、Git、uv、GCC/G++、curl、PDF 文本提取等工具。Python 包、编译产物和大数据集可放在持久目录 `/env`。可用 `LAB_UV_INDEX` 指定公开 Python 包索引。
+- `library/index.md` 汇总目标、指导和逐轮记录。`library/notebook.md` 是研究员的最新判断，历史版本在 `library/notes/`。原始脚本、失败和测量应以对应轮次为准。
+- `library/run-N/` 保存提交时的源码、执行命令、镜像 ID、资源配置、输出和结果。正式实验使用一次性源码副本，复用 `/env`。评审可只读检查工程、证据和当前环境。依赖和数据可能变化，复核时核对版本和指纹。
+- `run-N/` 保存会话事件、决策和 Docker 记录。`state.db` 保存进度，`report.md` 从已提交记录生成。
+
+开发和实验容器能联网。宿主 Codex 负责搜索和推理，通过 MCP 访问容器 Shell。容器不挂载宿主账户、Docker socket 或控制数据库。研究材料会传给模型，使用不含敏感数据的专用环境。项目保留在 `.lab/`，Codex 普通研究会话另有 CLI 本地记录。
+
+## 长期运行
+
+可用服务管理器托管 `work`，指定仓库工作目录和包含 uv、Docker、Codex 的 PATH。SIGTERM 或 Ctrl+C 停止派发并等待在途操作。只运行到空闲时用 `work --drain`。重启时保留项目目录和容器，控制器按已有 ID 接管、收集和清理。出现错误先查 `status`、对应轮次的 `agent.log` 和 `events.jsonl`，排除故障后恢复。
+
+从 v0.1 升级前，先用旧版本收尾已经派发的单脚本作业。旧版的实验目录和数据库请保留。新任务使用 v0.2 镜像及独立目录。
+
+[架构与边界](docs/ARCHITECTURE.md) · [开发与验收](docs/DEVELOPMENT.md) · [许可证](LICENSE)
