@@ -27,7 +27,7 @@ def setup(db: sqlite3.Connection) -> None:
 
 def events(path: Path) -> Iterator[dict[str, Any]]:
     if path.exists():
-        with path.open() as f:
+        with path.open(errors="replace") as f:
             for line in f:
                 try:
                     yield json.loads(line)
@@ -58,10 +58,13 @@ def child_usage(parent: str, child: str) -> dict[str, int]:
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     result = {}
     for path in (home / "sessions").glob(f"*/*/*/*-{UUID(child)}.jsonl"):
-        for event in events(path):
+        stream = events(path)
+        header = next(stream, {}).get("payload", {})
+        if header.get("id") != child or header.get("forked_from_id") != parent:
+            continue
+        # A fork can contain the parent header as part of its inherited history.
+        for event in stream:
             p = event["payload"]
-            if event["type"] == "session_meta" and (p["id"] != child or p.get("forked_from_id") != parent):
-                break
             if p.get("type") == "token_count" and p.get("info"):
                 result = p["info"]["total_token_usage"]
     return result
@@ -144,11 +147,9 @@ def spent(db: sqlite3.Connection) -> tuple[int, float]:
 
 
 def budget(db: sqlite3.Connection, limits: Limits) -> str:
-    used, seconds = spent(db)
+    used, _ = spent(db)
     if limits.tokens and used >= limits.tokens:
         return "Token 预算用尽"
-    if limits.job_seconds and seconds + 1 > limits.job_seconds:
-        return "实验时间预算用尽"
     return ""
 
 

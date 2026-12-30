@@ -16,10 +16,11 @@ from time import sleep, time
 from typing import Any
 from uuid import uuid4
 
+import direction
 import questions
 import usage
-from agents import SUMMARY, decide
-from evidence import brief, highlights, phase, refresh, review_error, transcript, write_summary
+from agents import SUMMARY, ResumeError, decide
+from evidence import brief, highlights, phase, refresh, responsibility, review_error, transcript, write_summary
 from runner import Limits, cleanup, execute, freeze, publish, remove_session
 
 Agent = Callable[[str, str, Path], dict[str, Any]]
@@ -36,6 +37,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
 
 
 def schema(db: sqlite3.Connection) -> None:
+    direction.setup(db)
     questions.setup(db)
     usage.setup(db)
     db.execute(
@@ -118,28 +120,39 @@ def recover(db: sqlite3.Connection, root: Path) -> None:
     refresh(db, root)
 
 
-def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
+def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | None) -> None:
     with db:
         db.execute("BEGIN IMMEDIATE")
         info = project(db)
         last = latest(db)
         if info["state"] != "active" or (last and last["id"] >= info["budget"]):
             return
-        if usage.budget(db, Limits.load(root)):
+        if usage.budget(db, Limits.load(root)) or direction.reserve(db):
             return
-        previous = db.execute(
-            "SELECT id,action FROM turns WHERE action!='interrupted' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
         revision, guided = db.execute("SELECT count(*),max(after_turn) FROM guidance").fetchone()
-        reviewing = previous and previous["action"] in {"review", "challenge"} and (guided or 0) < previous["id"]
-        role = "review" if reviewing else "research"
+        role, reason = direction.route(db, director is not None)
+        plan = direction.latest(db)
+        if plan and not director:
+            raise ValueError("managed projects require a director")
+        stage = plan["stage"] if plan else "exploration"
+        resume, since = direction.session(db, role)
         turn = db.execute("INSERT INTO turns(role,action,note) VALUES(?,'calling','')", (role,)).lastrowid
-        db.execute("INSERT INTO calls(turn,stage,started) VALUES(?,?,?)", (turn, "exploration", time()))
+        db.execute("INSERT INTO calls(turn,stage,started,resume) VALUES(?,?,?,?)", (turn, stage, time(), resume))
         write_summary(db, root)
     folder = root / f"run-{turn}"
     folder.mkdir()
     assert turn is not None
-    reply = agent(role, transcript(db, root, turn), folder)
+    context = transcript(db, root, turn, resume=resume, since=since, reason=reason)
+    actor = director if role == "director" and director else agent
+    try:
+        reply = actor(role, context, folder)
+    except ResumeError as exc:
+        with db:
+            usage.finish(db, folder)
+            db.execute("UPDATE turns SET action='resume_failed',note=? WHERE id=?", (str(exc), turn))
+            db.execute("INSERT INTO failures VALUES(?,datetime('now'),?)", (turn, str(exc)))
+        print(root, exc, "Starting fresh next turn", file=sys.stderr, flush=True)
+        return
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
     action, note, command = reply["action"], reply["note"], reply["command"]
     new = reply.get("questions", [])
@@ -157,12 +170,26 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
         action = "revise" if role == "review" else "retry"
         note = reason
         rejected = True
+    if action == "close" and (role != "director" or reason != "verdict"):
+        raise ValueError("only director may close after accepted review")
+    if action == "accept" and role != "review":
+        raise ValueError("only reviewer may accept evidence")
     if action == "experiment":
-        if len(command.encode()) > 45000 or "\0" in command:
+        if role != "research":
+            raise ValueError("only researcher may submit experiments")
+        limits = Limits.load(root)
+        estimate = reply.get("estimate_seconds", 0)
+        approved = plan["approved"] if plan and plan["turn"] == turn - 1 and (guided or 0) < plan["turn"] else 0
+        if limits.job_seconds and limits.job_seconds - usage.spent(db)[1] < 1:
+            action, command = "park", ""
+            note = "实验时间预算已用尽。用 resume --job-seconds 调整总秒数。" + note
+        elif director and estimate >= limits.consult_seconds and estimate > approved:
+            action, command = "consult", ""
+            note = f"Estimated {estimate}s. Decide on a cheaper pilot or approve this proposal. " + note
+        elif len(command.encode()) > 45000 or "\0" in command:
             action, note, command = "retry", "Use a short Bash entry point in /work.", ""
         else:
             job = f"lab-{uuid4().hex}"
-            limits = Limits.load(root)
             if limits.job_seconds:
                 remaining = int(limits.job_seconds - usage.spent(db)[1])
                 limits = replace(limits, seconds=min(limits.seconds, remaining))
@@ -176,7 +203,18 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
             action, job = "superseded", None
             note = "New guidance received during session. Reconsider before acting. Original note: " + note
         else:
-            questions.record(db, turn, new, reply.get("resolutions", []), action)
+            if role == "director":
+                direction.record(
+                    db,
+                    turn,
+                    reply["stage"],
+                    reply["candidate"],
+                    reply["reset_researcher"] or action == "pivot",
+                    reply["approved_seconds"] if action in {"proceed", "pivot"} else 0,
+                )
+            questions.record(
+                db, turn, new, reply.get("resolutions", []), "reviewed" if action == "accept" and director else action
+            )
             if role == "research" and (body := reply.get("memory", "").strip()):
                 db.execute("INSERT INTO notebook VALUES (?,?)", (turn, body))
             fields = {k: reply[k].strip() for k in SUMMARY if reply.get(k, "").strip()}
@@ -184,7 +222,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
             db.execute("INSERT INTO decisions VALUES (?,?,?,?)", (turn, refs, addresses, summary))
         db.execute("UPDATE turns SET action=?,note=?,code=? WHERE id=?", (action, note, command, turn))
         db.execute("UPDATE project SET job=?,cancel=0", (job,))
-        if action == "accept":
+        if action == "close" or (action == "accept" and director is None):
             db.execute("UPDATE project SET state='closed'")
         elif action == "park":
             db.execute("UPDATE project SET state='paused'")
@@ -227,11 +265,11 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
     print(root.name, turn, "exit", status, flush=True)
 
 
-def step(root: Path, task: str, agent: Agent, runner: Runner | None) -> None:
+def step(root: Path, task: str, agent: Agent, runner: Runner | None, director: Agent | None) -> None:
     with database(root) as db:
         try:
             if task == "model":
-                model(db, root, agent)
+                model(db, root, agent, director)
             elif task == "job":
                 experiment(db, root, runner)
             else:
@@ -301,7 +339,7 @@ def pending(root: Path, db: sqlite3.Connection) -> str | None:
         return "job"
     if row and row["id"] >= info["budget"]:
         return None
-    return None if usage.budget(db, Limits.load(root)) else "model"
+    return None if usage.budget(db, Limits.load(root)) or direction.reserve(db) else "model"
 
 
 def schedule(
@@ -311,9 +349,14 @@ def schedule(
     watch: bool = False,
     models: int = 1,
     jobs: int = 1,
-    agent: Agent = decide,
+    agent: Agent | None = None,
+    director: Agent | None = None,
     runner: Runner | None = None,
 ) -> None:
+    # Embedded two-role clients can still supply their original agent without a director.
+    if agent is None:
+        agent = decide
+        director = director or decide
     stopping = False
 
     def stop(_signum: int, _frame: object) -> None:
@@ -351,6 +394,12 @@ def schedule(
                         future.result()
                     with database(root) as db:
                         if not projects[root]:
+                            if project(db)["state"] == "closed" and db.execute(
+                                "SELECT action FROM turns ORDER BY id DESC LIMIT 1"
+                            ).fetchone()[0] in {"close", "accept"}:
+                                retired.add(root)
+                                del projects[root]
+                                continue
                             recover(db, root)
                             projects[root] = True
                         task = pending(root, db)
@@ -379,7 +428,7 @@ def schedule(
                     slots[kind] -= 1
                     if task == "recover":
                         task = "job"
-                    active[root] = kind, pool.submit(step, root, task, agent, runner)
+                    active[root] = kind, pool.submit(step, root, task, agent, runner, director)
                     projects[root] = projects.pop(root)
             if not active and not watch and not reconciling:
                 if errors:
@@ -397,13 +446,14 @@ def run(
     root: Path,
     brief: str,
     limit: int,
-    agent: Agent = decide,
+    agent: Agent | None = None,
     runner: Runner | None = None,
     *,
+    director: Agent | None = None,
     limits: Limits | None = None,
 ) -> None:
     prepare(root, brief, limit, limits=limits)
-    schedule(root, single=True, agent=agent, runner=runner)
+    schedule(root, single=True, agent=agent, runner=runner, director=director)
 
 
 def control(root: Path, command: str, args: argparse.Namespace) -> None:
@@ -445,6 +495,7 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             info = project(db)
         fields = highlights(db, root, row)
         print(f"{root.name}  {info['state']} · {phase(info, row)}  {turn}/{info['budget']} 轮", info["job"] or "")
+        print(" ", responsibility(db, info, row), direction.reserve(db))
         counts, reason = questions.overview(db)
         print(" ", counts, brief(reason, 90))
         limits = Limits.load(root)
@@ -457,6 +508,9 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
         if not finding and row and row["action"] == "accept":
             finding = db.execute("SELECT note FROM turns WHERE id=?", (turn,)).fetchone()[0]
         print("  发现", brief(finding or "暂无", 105))
+        for key in ("主管", "候选方向"):
+            if key in fields:
+                print("  " + key, brief(fields[key], 110))
         if fields.get("需协助") and info["state"] == "paused":
             print("  需协助", brief(fields["需协助"], 80))
 

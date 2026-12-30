@@ -5,15 +5,29 @@ import os
 import signal
 import subprocess
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
 
+import direction
 import questions
+import usage
 from runner import Limits, disk_usage, publish, workspace
 
+DIRECTOR = """You are this project's research director. Do not run experiments or repeat the review.
+At start infer the real motivation, novelty, feasibility and opportunity cost. Set a focused stage goal
+and success or stopping criterion, leaving implementation to the researcher. Default to exploration.
+Use proceed to continue or deepen, pivot for a major change, park to shelve an unpromising direction.
+Set stage for the next work, advancing or retreating on evidence. reset_researcher only for fixation
+or major changes. At consult/stall compare the proposed cost with a smaller pilot, time, CPU, token
+estimates and expected decision value. approved_seconds grants a one-job exception to consult_seconds
+only if worthwhile, otherwise 0. Never exceed user limits. Use questions for indispensable decisions.
+Only at verdict after reviewer acceptance may you close. Assess what was actually answered,
+unresolved limitations, unexpected mechanisms, low-cost discoveries and publication potential.
+Continue only for substantial marginal knowledge. Preserve the reviewer's scope. Put tangential
+leads in candidate (or empty) for the user. Never launch them. Give a concise rationale in note.
+Use Chinese. Leave command, addresses, references and memory empty. Use tools only if necessary."""
 RESEARCH = """You are the responsible research scientist. Work autonomously on the goal.
-Use live web search to find relevant primary papers, documentation and data. Check sources,
+Use live web search when relevant for primary papers, documentation and data. Check sources,
 record URLs, versions and uncertainties. Use native subagents for parallel investigation when useful.
 Your lab shell is Bash in the persistent project /work. Directly edit and debug real multi-file
 projects there. You may clone repositories, build software, install packages with uv, use compilers
@@ -33,6 +47,12 @@ review requests before resubmitting. For follow-up experiments list the retest I
 e.g. run-3,run-6. Explain how the new design answers each. Cite the resulting successful runs
 when requesting review. Use challenge to propose a reasoned objection or alternative to a retest;
 it requests discussion only and cannot close the project. Park a stalled line with restart conditions.
+Estimate wall time in integer estimate_seconds for experiment (positive, 0 otherwise).
+Keep ordinary decisions autonomous. Before expensive work explain in note what uncertainty matters,
+how the result changes a decision, cheaper alternatives and expected time, tokens and compute.
+Use consult for major scope changes, resource increases or a job over the given threshold without
+approval. Prefer early stopping and pilots over exhaustive grids. For wrap_up prioritize a bounded reviewable claim over expansion. Leave two turns after review
+submission for independent audit and final decision. Do not start new work at the expense of review.
 Update memory as a standalone Markdown research notebook: progress and open questions, supported
 and untested hypotheses, evidence with run IDs, failed routes with reasons and retry conditions,
 discoveries, references, next directions. Preserve earlier knowledge and correct stale conclusions."""
@@ -52,8 +72,13 @@ Do not invent unnecessary extensions.
 For an intermediate methods review, return retest if validation remains. Only accept a final claim.
 Park a stalled line with restart conditions. Leave memory and command empty."""
 COMMON = """
+Apply the current stage and director guidance. Spend resources proportionally to expected knowledge.
+Treat the new JSON as an update to this project. Read archived evidence selectively. Avoid repeating
+large outputs or earlier research. Use the remaining budget including this call. Only the reviewer
+can accept a claim and only the director can close after acceptance.
+
 Understand the user's underlying motivation and research taste, not just the literal wording.
-Both researchers and reviewers can ask the human at any stage, including the first turn.
+All three roles can ask the human at any stage, including the first turn.
 First use prior human_questions and guidance. Do not repeat answered or outstanding questions.
 Resolve technical choices, routine design, facts and implementation yourself via reading, search,
 reasoning or cheap experiments. Never ask for permission or require routine confirmation.
@@ -131,23 +156,50 @@ def objects(keys: tuple[str, ...]) -> dict[str, object]:
     }
 
 
+class ResumeError(RuntimeError):
+    """A thread could not be reattached. Retry from committed context on the next turn."""
+
+
 def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
+    data = json.loads(context)
+    resume = data.pop("resume", None)
     review = role == "review"
-    choices = (
-        ["accept", "revise", "retest", "park"] if review else ["experiment", "continue", "review", "challenge", "park"]
-    )
+    director = role == "director"
+    if director:
+        choices = ["proceed", "pivot", "park", "wait"]
+        if data["reason"] == "verdict":
+            choices.append("close")
+    elif review:
+        choices = ["accept", "revise", "retest", "park", "wait"]
+    else:
+        choices = ["experiment", "continue", "review", "challenge", "consult", "park", "wait"]
     fields: dict[str, dict[str, object]] = {key: {"type": "string"} for key in FIELDS}
-    choices.append("wait")
     fields["action"]["enum"] = choices
+    if director:
+        fields["stage"] = {"type": "string", "enum": list(direction.STAGES)}
+        fields["candidate"] = {"type": "string"}
+        fields["reset_researcher"] = {"type": "boolean"}
+        fields["approved_seconds"] = {"type": "integer"}
+    if role == "research":
+        fields["estimate_seconds"] = {"type": "integer"}
     fields["questions"] = objects(questions.FIELDS)
     fields["resolutions"] = objects(questions.RESOLUTION)
-    if review:
+    if review or director:
         for key in ("command", "memory", "addresses"):
             fields[key]["enum"] = [""]
     schema = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
-    prompt = (REVIEW if review else RESEARCH) + COMMON + context
-    with TemporaryDirectory() as tmp, workspace(folder, review) as name:
-        work = Path(tmp)
+    instructions = {"director": DIRECTOR, "research": RESEARCH, "review": REVIEW}[role]
+    prompt = (
+        ("" if resume else instructions + COMMON)
+        + "\n"
+        + direction.STAGES[data["stage"]]
+        + "\n"
+        + json.dumps(data, ensure_ascii=False)
+    )
+    work = folder.parent / ".sessions" / role
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (work / "reply.json").unlink(missing_ok=True)
+    with workspace(folder, role != "research") as name:
         (work / "schema.json").write_text(json.dumps(schema))
         server = (
             'mcp_servers.lab={command="docker",required=true,tool_timeout_sec=200,'
@@ -158,11 +210,7 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
         command = [
             "codex",
             "exec",
-            "--json",
-            "--skip-git-repo-check",
-            "--ignore-user-config",
-            "--no-read-memories",
-            "--no-subagents" if review else "--subagents",
+            *([] if resume else ["--no-read-memories", "--subagents" if role == "research" else "--no-subagents"]),
             "--disable",
             "shell_tool",
             "--disable",
@@ -171,7 +219,13 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
             "live",
             "--sandbox",
             "read-only",
+            *(["resume"] if resume else []),
+            "--json",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
             *(["--ephemeral"] if review else []),
+            "-c",
+            "project_doc_max_bytes=0",
             "-c",
             'approval_policy="never"',
             "-c",
@@ -180,9 +234,17 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
             "schema.json",
             "-o",
             "reply.json",
+            *([resume] if resume else []),
             "-",
         ]
-        invoke(command, prompt, work, folder)
+        try:
+            invoke(command, prompt, work, folder)
+        except RuntimeError as exc:
+            if resume and not any(e["type"] == "turn.started" for e in usage.events(folder / "events.jsonl")):
+                raise ResumeError(str(exc)) from exc
+            raise
+        if resume and usage.counters(folder / "events.jsonl")[0] != resume:
+            raise ResumeError("Codex returned a different thread")
         raw = (work / "reply.json").read_text()
         publish(folder / "reply.json", raw)
         result = json.loads(raw)
@@ -198,6 +260,18 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
             for i in result[key]
         ):
             raise ValueError(f"invalid {key}")
+    if director and (
+        type(result["approved_seconds"]) is not int
+        or type(result["reset_researcher"]) is not bool
+        or not isinstance(result["candidate"], str)
+        or result["stage"] not in direction.STAGES
+    ):
+        raise ValueError("invalid director data")
+    if role == "research" and (
+        type(result["estimate_seconds"]) is not int
+        or (result["action"] == "experiment" and result["estimate_seconds"] < 1)
+    ):
+        raise ValueError("invalid job estimate")
     if result["action"] not in choices or not result["note"].strip():
         raise ValueError("invalid action or empty note")
     if (result["action"] == "experiment") != bool(result["command"].strip()):

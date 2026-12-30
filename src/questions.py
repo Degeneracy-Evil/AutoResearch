@@ -64,7 +64,7 @@ def record(
                       VALUES(?,?,?,?,?,?,?,?)""",
             ("Q" + uuid4().hex[:16], turn, *(item[k].strip() for k in FIELDS)),
         )
-    if action == "accept":
+    if action in {"accept", "close"}:
         db.execute(
             """UPDATE questions SET status='archived',finished=CURRENT_TIMESTAMP,finished_turn=?
                       WHERE status='open' AND kind='optional'""",
