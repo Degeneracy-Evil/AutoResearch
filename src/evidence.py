@@ -27,13 +27,14 @@ def transcript(brief: str, rows: Sequence[sqlite3.Row], guidance: str = "") -> t
         history.append(record)
         if row["status"] == 0 and not record.get("incomplete"):
             evidence.append(row)
+    else:
+        if rows and rows[0]["id"] > 1:
+            history.append({"omitted_through_run": rows[0]["id"] - 1})
     payload = {"idea": brief, "guidance": guidance, "history": history[::-1]}
     return json.dumps(payload, ensure_ascii=False), evidence
 
 
-def ready(rows: Sequence[sqlite3.Row], evidence: list[sqlite3.Row]) -> bool:
-    if not evidence or evidence[0]["id"] != rows[-1]["id"]:
-        return False
+def distinct(evidence: list[sqlite3.Row]) -> bool:
     scripts = set()
     for row in evidence:
         try:

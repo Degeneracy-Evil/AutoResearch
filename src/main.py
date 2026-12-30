@@ -15,7 +15,7 @@ from time import sleep
 from uuid import uuid4
 
 from agents import decide
-from evidence import ready, transcript
+from evidence import distinct, transcript
 from runner import cleanup, execute, publish
 
 Agent = Callable[[str, str, Path], dict[str, str]]
@@ -68,7 +68,9 @@ def latest(db: sqlite3.Connection) -> sqlite3.Row | None:
 
 
 def project(db: sqlite3.Connection) -> sqlite3.Row:
-    row: sqlite3.Row = db.execute("SELECT * FROM project").fetchone()
+    row: sqlite3.Row | None = db.execute("SELECT * FROM project").fetchone()
+    if row is None:
+        raise RuntimeError("missing project settings")
     return row
 
 
@@ -86,6 +88,7 @@ def report(db: sqlite3.Connection, root: Path) -> None:
 def recover(db: sqlite3.Connection, root: Path) -> None:
     with db:
         db.execute("UPDATE turns SET action='interrupted', note='Session interrupted' WHERE action='calling'")
+        db.execute("CREATE TABLE IF NOT EXISTS failures (turn INTEGER, recorded TEXT, message TEXT)")
     report(db, root)
 
 
@@ -111,7 +114,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
     action, note, code = reply["action"], reply["note"], reply["code"]
     job = None
-    if action == "accept" and len(evidence) < 2:
+    if action == "accept" and not distinct(evidence):
         action, note = "revise", "Insufficient complete evidence in review context. Rerun concisely."
     if action == "experiment":
         if len(code.encode()) > 45000 or "\0" in code:
@@ -122,7 +125,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
             publish(folder / "experiment.py", code)
             publish(folder / "job.txt", job)
             action = "queued"
-    elif action == "review" and not ready(rows, evidence):
+    elif action == "review" and (not evidence or evidence[0]["id"] != rows[-1]["id"] or not distinct(evidence)):
         action, note = "retry", "Need a successful follow-up and two distinct scripts with complete, concise output."
     with db:
         db.execute("UPDATE turns SET action=?,note=?,code=? WHERE id=?", (action, note, code, turn))
@@ -175,6 +178,7 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None) -> None:
         except ERRORS as exc:
             message = f"{type(exc).__name__}: {exc}"
             with db:
+                db.execute("INSERT INTO failures SELECT max(id),datetime('now'),? FROM turns", (message,))
                 db.execute("UPDATE project SET state='paused', error=?", (message,))
                 db.execute("UPDATE turns SET action='interrupted',note=? WHERE action='calling'", (message,))
             print(root, message, file=sys.stderr, flush=True)
@@ -182,14 +186,20 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None) -> None:
             report(db, root)
 
 
-def pending(db: sqlite3.Connection) -> str | None:
+def pending(root: Path, db: sqlite3.Connection) -> str | None:
     info = project(db)
+    row = db.execute("SELECT id,action FROM turns ORDER BY id DESC LIMIT 1").fetchone()
     if info["error"]:
+        if row and row["action"] == "running":
+            folder = root / f"run-{row['id']}"
+            if (folder / "container.txt").exists() and not (folder / "state.json").exists():
+                return "reserved"
         return None
     if info["cleanup"]:
         return "cleanup"
-    row = db.execute("SELECT id,action FROM turns ORDER BY id DESC LIMIT 1").fetchone()
-    if row and (row["action"] == "running" or info["cancel"]):
+    if row and row["action"] == "running":
+        return "recover"
+    if row and info["cancel"]:
         return "job"
     if info["state"] != "active":
         return None
@@ -221,41 +231,63 @@ def schedule(
         if watch:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 stack.callback(signal.signal, sig, signal.signal(sig, stop))
-        if not single:
-            owner = stack.enter_context((directory / "worker.lock").open("a"))
-            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        owner = stack.enter_context((directory / ("lock" if single else "worker.lock")).open("a"))
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pool = stack.enter_context(ThreadPoolExecutor(models + jobs))
         active: dict[Path, tuple[str, Future[None]]] = {}
-        projects: dict[Path, sqlite3.Connection] = {}
+        # Dispatch moves a project to the end. Closed projects need no open handles.
+        projects: dict[Path, bool] = {}
+        retired: set[Path] = set()
+        errors: dict[Path, str] = {}
         while not stopping:
-            for root, (_, future) in list(active.items()):
-                if future.done():
-                    del active[root]
-                    future.result()
-            for root in [directory] if single else sorted(p.parent for p in directory.glob("*/submitted")):
-                if root not in projects:
-                    lock = stack.enter_context((root / "lock").open("a"))
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    projects[root] = stack.enter_context(database(root))
-                    recover(projects[root], root)
             slots = {"model": models, "job": jobs}
-            for kind, _ in active.values():
-                slots[kind] -= 1
-            for root, db in list(projects.items()):
-                if root in active:
-                    continue
-                task = pending(db)
-                if task is None:
-                    continue
+            tasks: dict[Path, str] = {}
+            for root in [directory] if single else sorted(p.parent for p in directory.glob("*/submitted")):
+                if root not in retired:
+                    projects.setdefault(root, False)
+            for root in list(projects):
+                try:
+                    if root in active:
+                        kind, future = active[root]
+                        if not future.done():
+                            slots[kind] -= 1
+                            continue
+                        del active[root]
+                        future.result()
+                    with database(root) as db:
+                        if not projects[root]:
+                            recover(db, root)
+                            projects[root] = True
+                        info = project(db)
+                        task = pending(root, db)
+                    if info["error"]:
+                        errors[root] = info["error"]
+                    else:
+                        errors.pop(root, None)
+                    if task == "reserved":
+                        slots["job"] -= 1
+                    elif task:
+                        tasks[root] = task
+                    elif info["state"] == "closed":
+                        retired.add(root)
+                        del projects[root]
+                except ERRORS as exc:
+                    retired.add(root)
+                    del projects[root]
+                    errors[root] = str(exc)
+                    print(root, exc, file=sys.stderr, flush=True)
+            # Account for all live containers before dispatching fresh work.
+            for root, task in sorted(tasks.items(), key=lambda item: item[1] != "recover"):
                 kind = "model" if task == "model" else "job"
-                if slots[kind] > 0:
+                if slots[kind] > 0 or task == "recover":
                     slots[kind] -= 1
+                    if task == "recover":
+                        task = "job"
                     active[root] = kind, pool.submit(step, root, task, agent, runner)
                     projects[root] = projects.pop(root)
             if not active and not watch:
-                for root, db in projects.items():
-                    if error := project(db)["error"]:
-                        raise RuntimeError(f"{root}: {error}")
+                if errors:
+                    raise RuntimeError("\n".join(f"{root}: {error}" for root, error in errors.items()))
                 break
             if active:
                 wait([future for _, future in active.values()], timeout=1, return_when=FIRST_COMPLETED)
@@ -347,7 +379,7 @@ def main() -> None:
         if command == "cancel":
             sub.add_argument("job")
     argv = sys.argv[1:]
-    if argv and not argv[0].startswith("-") and argv[0] not in commands.choices:
+    if argv and argv[0] not in {"-h", "--help"} and argv[0] not in commands.choices:
         argv.insert(0, "run")
     args = parser.parse_args(argv)
     try:
@@ -359,7 +391,10 @@ def main() -> None:
             schedule(QUEUE, watch=not args.drain, models=args.models, jobs=args.jobs)
         elif args.command == "status" and not args.name:
             for path in sorted(QUEUE.glob("*/submitted")):
-                control(path.parent, "status", args)
+                try:
+                    control(path.parent, "status", args)
+                except ERRORS as exc:
+                    print(path.parent.name, "unavailable", exc, file=sys.stderr)
         else:
             name = args.name or (args.idea.stem if args.command == "submit" else "")
             if not name or name in {".", ".."} or Path(name).name != name:

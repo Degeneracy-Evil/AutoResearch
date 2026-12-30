@@ -109,3 +109,24 @@ def test_recover_unsettled_job(tmp_path: Path) -> None:
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     with database(tmp_path) as db:
         assert db.execute("SELECT COUNT(*),status FROM turns").fetchone()[:] == (1, 0)
+
+
+def test_bad_project_does_not_stop_queue(tmp_path: Path) -> None:
+    import pytest
+
+    from main import prepare, schedule
+
+    damaged = tmp_path / "a"
+    damaged.mkdir()
+    (damaged / "submitted").touch()
+    (damaged / "state.db").write_bytes(b"invalid SQLite database")
+    good = tmp_path / "b"
+    prepare(good, "good", 1, new=True)
+
+    def agent(_role: str, _context: str, folder: Path) -> dict[str, str]:
+        assert folder.parent == good
+        return {"action": "park", "note": "finished", "code": ""}
+
+    with pytest.raises(RuntimeError, match="not a database"):
+        schedule(tmp_path, agent=agent)
+    assert "finished" in (good / "report.md").read_text()

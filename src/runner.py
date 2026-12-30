@@ -68,7 +68,8 @@ def create(folder: Path, name: str) -> str:
             "--user=65534:65534",
             "--tmpfs=/tmp:size=64m",
             "--log-driver=local",
-            "--log-opt=max-size=1m",
+            # Allow per-line metadata even for a stream of single-byte lines.
+            "--log-opt=max-size=32m",
             "--log-opt=max-file=1",
             "--log-opt=compress=false",
             "--env-file=/dev/stdin",
@@ -95,6 +96,8 @@ def execute(folder: Path, cancelled: Callable[[], bool] = lambda: False) -> tupl
     name = (folder / "job.txt").read_text()
     marker = folder / "container.txt"
     container = lookup(name)
+    if marker.exists() and not container and cancelled():
+        return 130, "Container missing. Cancelled"
     if marker.exists() and marker.read_text() != container:
         raise RuntimeError(f"Missing or replaced container {name}. Refusing to repeat this job.")
     if not container:
