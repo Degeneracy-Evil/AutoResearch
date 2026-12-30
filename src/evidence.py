@@ -68,12 +68,16 @@ def transcript(db: sqlite3.Connection, root: Path, turn: int) -> str:
 
 def supported(db: sqlite3.Connection, references: str) -> bool:
     """Verify citations, leaving scientific sufficiency to an independent reviewer."""
+    measured = False
     for name in references.split(","):
         match = re.fullmatch(r"run-([1-9][0-9]*)", name.strip())
         if not match:
             return False
-        if not db.execute(
-            "SELECT 1 FROM turns WHERE id=? AND action='experiment' AND status=0", (match[1],)
-        ).fetchone():
+        row = db.execute("SELECT role,action,status FROM turns WHERE id=?", (match[1],)).fetchone()
+        if not row:
             return False
-    return True
+        if row["action"] == "experiment" and row["status"] == 0:
+            measured = True
+        elif row["role"] != "review" or row["action"] != "revise":
+            return False
+    return measured

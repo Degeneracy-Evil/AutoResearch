@@ -224,3 +224,18 @@ def test_older_evidence_remains_searchable(tmp_path: Path) -> None:
         assert "Retry only" in context and "avoid leakage" in context
         assert "early negative finding" in (tmp_path / "library/index.md").read_text()
         assert "Retry only" in (tmp_path / "library/notes/run-1.md").read_text()
+
+
+def test_methods_review_is_context_not_a_measurement(tmp_path: Path) -> None:
+    from evidence import supported
+    from main import database, prepare
+
+    prepare(tmp_path, "study", 8)
+    with database(tmp_path) as db, db:
+        db.executemany(
+            "INSERT INTO turns(role,action,status) VALUES(?,?,?)",
+            [("research", "experiment", 0), ("review", "revise", None), ("research", "experiment", 7)],
+        )
+        assert supported(db, "run-1,run-2")
+        assert not supported(db, "run-2")
+        assert not supported(db, "run-1,run-2,run-3")

@@ -115,7 +115,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
     job = None
     if action in {"accept", "review"} and not supported(db, reply.get("references", "")):
         action = "revise" if role == "review" else "retry"
-        note = "Cite existing successful experiments using run-N references."
+        note = "Cite successful experiments (run-N). Prior reviewer revisions are optional. See /library/index.md."
     if action == "experiment":
         if len(command.encode()) > 45000 or "\0" in command:
             action, note, command = "retry", "Use a short Bash entry point in /work.", ""
