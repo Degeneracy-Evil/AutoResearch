@@ -78,8 +78,10 @@ cat .lab/projects/forecast/library/notebook.md
 
 ```bash
 mkdir -p .lab
-nohup .venv/bin/python -u src/main.py work --models 1 --jobs 2 >.lab/worker.log 2>&1 </dev/null &
-echo $! > .lab/worker.pid
+nohup setsid sh -c '
+  echo $$ > .lab/worker.pid
+  exec .venv/bin/python -u src/main.py work --models 1 --jobs 2
+' >.lab/worker.log 2>&1 </dev/null &
 tail -f .lab/worker.log
 ```
 
