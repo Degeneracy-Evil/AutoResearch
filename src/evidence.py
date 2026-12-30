@@ -11,9 +11,16 @@ from runner import Limits, publish
 def refresh(db: sqlite3.Connection, root: Path) -> None:
     """Rebuild the human and agent views from committed decisions, including failures."""
     library = root / "library"
-    current = db.execute("SELECT body FROM notebook ORDER BY turn DESC LIMIT 1").fetchone()
+    notes = library / "notes"
+    notes.mkdir(exist_ok=True)
+    current = None
+    for row in db.execute("SELECT turn,body FROM notebook ORDER BY turn"):
+        version = notes / f"run-{row['turn']}.md"
+        current = row["body"]
+        if not version.exists():
+            publish(version, current)
     if current:
-        publish(library / "notebook.md", current[0])
+        publish(library / "notebook.md", current)
     guidance = db.execute("SELECT * FROM guidance ORDER BY id")
     index = [(root / "idea.md").read_text(), "## Guidance"]
     index.extend(f"After run-{g['after_turn']}: {g['note']}" for g in guidance)

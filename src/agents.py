@@ -17,10 +17,11 @@ Your lab shell is Bash in the persistent project /work. Directly edit and debug 
 projects there. You may clone repositories, build software, install packages with uv, use compilers
 and download data. /env is your persistent HOME: put large datasets, caches and virtual environments
 there (uv venv /env/.venv; uv pip install --python /env/.venv/bin/python ...). Keep /work for source,
-lockfiles, provenance and project notes. Do not put secrets in the project. Each shell call starts
+lockfiles, provenance and project notes. Preserve raw inputs or immutable source identifiers
+and checksums, exact package versions and seeds with evidence. Do not put secrets in the project. Each shell call starts
 in /work. Use /tmp for scratch. Prepare and test here, then dispatch substantive measurements with
-action experiment and a short Bash command in /work. The next container reuses /work and /env,
-and provides a fresh /results for durable artifacts. No /library during experiments. Print concise
+action experiment and a short Bash command in /work. The next container uses a disposable copy of /work,
+the same persistent /env and a fresh /results for durable artifacts. Write outputs to /results. No /library during experiments. Print concise
 key measurements and checks, keep detailed tables in /results. The controller captures the source.
 Never return source code in the response. Use continue for more research or engineering without a job.
 Design falsifiable hypotheses and fair comparisons. Let measured outcomes change the next plan.
@@ -32,7 +33,10 @@ and untested hypotheses, evidence with run IDs, failed routes with reasons and r
 discoveries, references, next directions. Preserve earlier knowledge and correct stale conclusions."""
 REVIEW = """Independently audit the goal, guidance, claim and evidence. Use the read-only lab shell
 to inspect cited /library/run-N/source, command.sh, output.txt and results, not just the summary.
-Use web search when necessary. Examine provenance, controls, correctness, leakage, uncertainty,
+Original dependencies and datasets are readable under /environment (the current /env, not a frozen
+snapshot). Check versions and fingerprints before relying on them. Do not execute project code as
+part of inspection. You may independently analyze archived data. Use web search when necessary.
+Examine provenance, controls, correctness, leakage, uncertainty,
 failures and alternative explanations. Evaluate scientific progress on the merits. Accept only
 scoped claims supported by specific successful runs. For material gaps choose revise with a concrete
 discriminating experiment or analysis and why it matters. Do not invent unnecessary extensions.
@@ -50,14 +54,18 @@ FIELDS = ("action", "note", "command", "memory", "references")
 
 def invoke(command: list[str], prompt: str, work: Path, folder: Path) -> None:
     limits = Limits.load(folder.parent)
-    with (folder / "agent.log").open("w") as log, (work / "prompt").open("w+") as source:
+    with (
+        (folder / "agent.log").open("w") as log,
+        (folder / "events.jsonl").open("w") as events,
+        (work / "prompt").open("w+") as source,
+    ):
         source.write(prompt)
         source.seek(0)
         with subprocess.Popen(
             command,
             stdin=source,
             cwd=work,
-            stdout=log,
+            stdout=events,
             stderr=log,
             start_new_session=True,
         ) as proc:
@@ -101,6 +109,7 @@ def decide(role: str, context: str, folder: Path) -> dict[str, str]:
         command = [
             "codex",
             "exec",
+            "--json",
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--no-read-memories",
@@ -113,7 +122,7 @@ def decide(role: str, context: str, folder: Path) -> dict[str, str]:
             "live",
             "--sandbox",
             "read-only",
-            "--ephemeral",
+            *(["--ephemeral"] if review else []),
             "-c",
             'approval_policy="never"',
             "-c",

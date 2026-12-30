@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -49,10 +50,16 @@ def lookup(name: str) -> str:
 
 def disk_usage(root: Path) -> int:
     # Do not follow links created by the researcher. Includes frozen evidence.
-    return int(subprocess.check_output(["du", "-sb", "--", root], timeout=60).split(maxsplit=1)[0])
+    command = ["du", "-sb", "--", str(root)]
+    # File trees can change during package installation. Retry a racing scan.
+    try:
+        result = subprocess.check_output(command, timeout=60, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError:
+        result = subprocess.check_output(command, timeout=60)
+    return int(result.split(maxsplit=1)[0])
 
 
-def options(root: Path, limits: Limits, *, review: bool = False) -> list[str]:
+def options(root: Path, limits: Limits, *, review: bool = False, checkout: Path | None = None) -> list[str]:
     args = [
         "--read-only",
         "--cap-drop=ALL",
@@ -67,13 +74,14 @@ def options(root: Path, limits: Limits, *, review: bool = False) -> list[str]:
         "--workdir=/work",
     ]
     if review:
-        args.extend(["--network=none", "--env=HOME=/tmp"])
+        args.extend(["--network=none", "--env=HOME=/tmp", "-v", f"{root.resolve()}/env:/environment:ro"])
     else:
         args.extend(["-v", f"{root.resolve()}/env:/env"])
         index = os.getenv("LAB_UV_INDEX")
         if index:
             args.extend(["-e", f"UV_DEFAULT_INDEX={index}", "-e", f"PIP_INDEX_URL={index}"])
-    args.extend(["-v", f"{root.resolve()}/work:/work" + (":ro" if review else "")])
+    work = checkout or root / "work"
+    args.extend(["-v", f"{work.resolve()}:/work" + (":ro" if review else "")])
     return args
 
 
@@ -87,7 +95,7 @@ def remove_session(folder: Path) -> None:
 def workspace(folder: Path, review: bool) -> Iterator[str]:
     root = folder.parent
     limits = Limits.load(root)
-    if not review and disk_usage(root) > limits.disk * 1048576:
+    if disk_usage(root) > limits.disk * 1048576:
         raise RuntimeError("Project exceeds disk budget")
     name = f"lab-session-{uuid4().hex}"
     publish(folder / "session.txt", name)
@@ -105,8 +113,9 @@ def workspace(folder: Path, review: bool) -> Iterator[str]:
             "-v",
             f"{Path(__file__).resolve().with_name('shell.py')}:/shell.py:ro",
             "--log-driver=none",
+            "--rm",
             image,
-            "sleep",
+            "/usr/bin/sleep",
             str(limits.session + 60),
         )
         yield name
@@ -119,7 +128,6 @@ def freeze(folder: Path, command: str) -> None:
     archive = root / "library" / folder.name
     archive.mkdir()
     publish(archive / "command.sh", command)
-    publish(folder / "command.sh", command)
     if (folder / "image.txt").exists():
         publish(archive / "image.txt", (folder / "image.txt").read_bytes())
     Limits.load(root).save(archive)
@@ -155,11 +163,18 @@ def create(folder: Path, name: str) -> str:
     limits = Limits.load(archive)
     image = (archive / "image.txt").read_text()
     command = base64.b64encode((archive / "command.sh").read_bytes())
+    checkout = folder / "checkout"
+    if not checkout.exists():
+        staging = folder / "checkout.tmp"
+        if staging.exists():
+            shutil.rmtree(staging)
+        subprocess.run(["cp", "-a", "--reflink=auto", archive / "source", staging], check=True)
+        staging.rename(checkout)
     result = docker(
         "create",
         "--name",
         name,
-        *options(root, limits),
+        *options(root, limits, checkout=checkout),
         "-v",
         f"{archive.resolve()}/results:/results",
         "--log-driver=local",
@@ -168,12 +183,13 @@ def create(folder: Path, name: str) -> str:
         "--log-opt=compress=false",
         "--env-file=/dev/stdin",
         image,
-        "timeout",
+        "/usr/bin/timeout",
         "-s",
         "KILL",
         str(limits.seconds),
-        "python",
+        "/usr/local/bin/python",
         "-I",
+        "-S",
         "-B",
         "-u",
         "-c",
@@ -196,7 +212,7 @@ def execute(folder: Path, cancelled: Callable[[], bool] = lambda: False) -> tupl
         container = create(folder, name)
     if not marker.exists():
         publish(marker, container)
-    limits = Limits.load(folder.parent)
+    limits = Limits.load(folder.parent / "library" / folder.name)
     check = 0.0
     over = folder / "disk-exceeded"
     while True:
@@ -242,3 +258,6 @@ def cleanup(folder: Path) -> None:
         container = lookup((folder / "job.txt").read_text())
         if container and container == marker.read_text():
             docker("rm", container)
+    checkout = folder / "checkout"
+    if checkout.is_dir():
+        shutil.rmtree(checkout)

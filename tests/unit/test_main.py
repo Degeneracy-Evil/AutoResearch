@@ -29,7 +29,7 @@ def test_loop(tmp_path: Path) -> None:
         return {"action": action, "note": note, "command": code, "references": ids}
 
     def runner(folder: Path) -> tuple[int, str]:
-        return 0, (folder / "command.sh").read_text()[6:-1]
+        return 0, (folder.parent / "library" / folder.name / "command.sh").read_text()[6:-1]
 
     run(tmp_path, "test", 3, agent, runner)
     run(tmp_path, "test", 10, agent, runner)
@@ -182,3 +182,45 @@ def test_new_guidance_invalidates_acceptance(tmp_path: Path) -> None:
             "continue",
         ]
     assert (tmp_path / "library/run-1/source/method.R").read_text() == "first"
+
+
+def test_inspection_error_is_reconciled(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from main import database, pending, prepare, recover
+
+    prepare(tmp_path, "experiment", 1)
+    folder = tmp_path / "run-1"
+    folder.mkdir()
+    (folder / "container.txt").write_text("recorded-id")
+    with database(tmp_path) as db, db:
+        recover(db, tmp_path)
+        db.execute("INSERT INTO turns(role,action,note) VALUES('research','running','job')")
+        db.execute("UPDATE project SET error='lost response'")
+        db.execute("INSERT INTO failures VALUES(1,datetime(100, 'unixepoch'),'lost response')")
+        with patch("main.time", return_value=101):
+            assert pending(tmp_path, db) == "reserved"
+        with patch("main.time", return_value=116):
+            assert pending(tmp_path, db) == "recover"
+        with patch("main.time", return_value=4000):
+            assert pending(tmp_path, db) is None
+
+
+def test_older_evidence_remains_searchable(tmp_path: Path) -> None:
+    from evidence import refresh, transcript
+    from main import database, prepare, recover
+
+    prepare(tmp_path, "initial direction", 100)
+    with database(tmp_path) as db, db:
+        recover(db, tmp_path)
+        db.execute("INSERT INTO turns(role,action,note) VALUES('research','continue','early negative finding')")
+        db.execute("INSERT INTO notebook VALUES(1, 'Retry only with a longer series')")
+        db.execute("INSERT INTO guidance(after_turn,note) VALUES (1,'avoid leakage')")
+        db.executemany(
+            "INSERT INTO turns(role,action,note) VALUES('research','continue',?)", [(str(i),) for i in range(80)]
+        )
+        refresh(db, tmp_path)
+        context = transcript(db, tmp_path, 82)
+        assert "Retry only" in context and "avoid leakage" in context
+        assert "early negative finding" in (tmp_path / "library/index.md").read_text()
+        assert "Retry only" in (tmp_path / "library/notes/run-1.md").read_text()

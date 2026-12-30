@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from time import sleep, time
 from uuid import uuid4
@@ -39,13 +40,13 @@ def prepare(root: Path, brief: str, limit: int, *, new: bool = False, limits: Li
         raise ValueError("use resume for queued projects")
     with (root / "lock").open("a") as lock, database(root) as db, db:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not (root / "resources.json").exists():
-            (limits or Limits()).save(root)
         idea = root / "idea.md"
         if idea.exists() and idea.read_text() != brief:
             raise ValueError("idea changed, use a new project directory")
         if not idea.exists():
             publish(idea, brief)
+        if limits or not (root / "resources.json").exists():
+            (limits or Limits()).save(root)
         db.execute(
             "CREATE TABLE IF NOT EXISTS turns (id INTEGER PRIMARY KEY, role TEXT, action TEXT, "
             "note TEXT, code TEXT, status INTEGER, output TEXT)"
@@ -59,7 +60,7 @@ def prepare(root: Path, brief: str, limit: int, *, new: bool = False, limits: Li
         state = "closed" if last and last["action"] == "accept" else "active"
         db.execute("INSERT OR IGNORE INTO project(id,state,budget) VALUES(1,?,?)", (state, limit))
         db.execute("UPDATE project SET budget=?", (limit,))
-        db.execute("UPDATE project SET state='active',error='' WHERE state='paused'")
+        db.execute("UPDATE project SET state='active',error='' WHERE state!='closed'")
     if new:
         (root / "submitted").touch()
 
@@ -188,7 +189,12 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None) -> None:
             message = f"{type(exc).__name__}: {exc}"
             with db:
                 db.execute("INSERT INTO failures SELECT max(id),datetime('now'),? FROM turns", (message,))
-                db.execute("UPDATE project SET state='paused', error=?", (message,))
+                row = latest(db)
+                retrying = row and row["action"] == "running" and (root / f"run-{row['id']}/container.txt").exists()
+                if retrying:
+                    db.execute("UPDATE project SET error=?", (message,))
+                else:
+                    db.execute("UPDATE project SET state='paused', error=?", (message,))
                 db.execute("UPDATE turns SET action='interrupted',note=? WHERE action='calling'", (message,))
             print(root, message, file=sys.stderr, flush=True)
         if task != "cleanup":
@@ -201,11 +207,17 @@ def pending(root: Path, db: sqlite3.Connection) -> str | None:
     if info["error"]:
         if row and row["action"] == "running":
             folder = root / f"run-{row['id']}"
-            if (folder / "container.txt").exists() and not (folder / "state.json").exists():
-                failure = db.execute(
-                    "SELECT unixepoch(max(recorded)) FROM failures WHERE turn=?", (row["id"],)
+            marker = folder / "container.txt"
+            if marker.exists():
+                first, last = db.execute(
+                    "SELECT unixepoch(min(recorded)),unixepoch(max(recorded)) FROM failures WHERE turn=?", (row["id"],)
                 ).fetchone()
-                if not failure[0] or time() - failure[0] >= 15:
+                # Reconcile in-flight jobs even while paused. A failed lookup must not reserve a
+                # slot forever. The in-container watchdog bounds execution without the controller.
+                now = time()
+                if not last or now - last >= 15:
+                    if first and now - first > Limits.load(root / "library" / folder.name).seconds + 60:
+                        return None
                     return "recover"
                 return "reserved"
         return None
@@ -256,6 +268,7 @@ def schedule(
         while not stopping:
             slots = {"model": models, "job": jobs}
             tasks: dict[Path, str] = {}
+            reconciling = False
             for root in [directory] if single else sorted(p.parent for p in directory.glob("*/submitted")):
                 if root not in retired:
                     projects.setdefault(root, False)
@@ -279,6 +292,7 @@ def schedule(
                     else:
                         errors.pop(root, None)
                     if task == "reserved":
+                        reconciling = True
                         slots["job"] -= 1
                     elif task:
                         tasks[root] = task
@@ -299,7 +313,7 @@ def schedule(
                         task = "job"
                     active[root] = kind, pool.submit(step, root, task, agent, runner)
                     projects[root] = projects.pop(root)
-            if not active and not watch:
+            if not active and not watch and not reconciling:
                 if errors:
                     raise RuntimeError("\n".join(f"{root}: {error}" for root, error in errors.items()))
                 break
@@ -311,8 +325,16 @@ def schedule(
             future.result()
 
 
-def run(root: Path, brief: str, limit: int, agent: Agent = decide, runner: Runner | None = None) -> None:
-    prepare(root, brief, limit)
+def run(
+    root: Path,
+    brief: str,
+    limit: int,
+    agent: Agent = decide,
+    runner: Runner | None = None,
+    *,
+    limits: Limits | None = None,
+) -> None:
+    prepare(root, brief, limit, limits=limits)
     schedule(root, single=True, agent=agent, runner=runner)
 
 
@@ -334,7 +356,8 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
                 if args.turns < info["budget"]:
                     raise ValueError("cannot reduce the total budget")
                 db.execute("UPDATE project SET budget=?", (args.turns,))
-            db.execute("UPDATE project SET state='active',error='' WHERE state='paused'")
+            configure(root, args).save(root)
+            db.execute("UPDATE project SET state='active',error=''")
         elif command == "guide":
             if info["state"] == "closed":
                 raise ValueError("project already accepted")
@@ -370,18 +393,31 @@ def positive(value: str) -> int:
     return number
 
 
+def resource_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cpus", type=float)
+    parser.add_argument("--memory", type=positive, help="MiB per container")
+    parser.add_argument("--disk", type=positive, help="project MiB")
+    parser.add_argument("--seconds", type=positive, help="job duration")
+    parser.add_argument("--session", type=positive, help="model session seconds")
+    parser.add_argument("--image", help="local research image")
+
+
+def configure(root: Path, args: argparse.Namespace) -> Limits:
+    current = Limits.load(root)
+    changes = {k: v for k, v in vars(args).items() if k in vars(current) and v is not None}
+    limits = replace(current, **changes)
+    if not 0 < limits.cpus < float("inf"):
+        raise ValueError("cpus must be positive and finite")
+    return limits
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command")
     for command in ("run", "submit"):
         sub = commands.add_parser(command)
         sub.add_argument("idea", type=Path)
-        sub.add_argument("--cpus", type=float, default=Limits.cpus)
-        sub.add_argument("--memory", type=positive, default=Limits.memory, help="MiB")
-        sub.add_argument("--disk", type=positive, default=Limits.disk, help="project MiB")
-        sub.add_argument("--seconds", type=positive, default=Limits.seconds, help="job duration")
-        sub.add_argument("--session", type=positive, default=Limits.session, help="model session seconds")
-        sub.add_argument("--image", default=Limits.image)
+        resource_flags(sub)
         sub.add_argument("--turns", type=positive, default=10, help="total model turn cap")
         if command == "run":
             sub.add_argument("--project", type=Path)
@@ -395,6 +431,7 @@ def main() -> None:
         sub = commands.add_parser(command)
         sub.add_argument("name", nargs="?" if command == "status" else None)
         if command == "resume":
+            resource_flags(sub)
             sub.add_argument("--turns", type=positive)
         if command == "guide":
             sub.add_argument("note")
@@ -405,16 +442,11 @@ def main() -> None:
         argv.insert(0, "run")
     args = parser.parse_args(argv)
     try:
-        if args.command in {"submit", "run"}:
-            if not 0 < args.cpus < float("inf"):
-                raise ValueError("cpus must be positive and finite")
-            limits = Limits(args.cpus, args.memory, args.disk, args.seconds, args.session, args.image)
         if not args.command:
             parser.print_help()
         elif args.command == "run":
             root = args.project or Path(".lab") / args.idea.stem
-            prepare(root, args.idea.read_text(), args.turns, limits=limits)
-            schedule(root, single=True)
+            run(root, args.idea.read_text(), args.turns, limits=configure(root, args))
         elif args.command == "work":
             schedule(QUEUE, watch=not args.drain, models=args.models, jobs=args.jobs)
         elif args.command == "status" and not args.name:
@@ -428,7 +460,7 @@ def main() -> None:
             if not name or name in {".", ".."} or Path(name).name != name:
                 raise ValueError("provide a project name without path separators")
             if args.command == "submit":
-                prepare(QUEUE / name, args.idea.read_text(), args.turns, new=True, limits=limits)
+                prepare(QUEUE / name, args.idea.read_text(), args.turns, new=True, limits=configure(QUEUE / name, args))
             else:
                 control(QUEUE / name, args.command, args)
     except ERRORS as exc:
