@@ -1,4 +1,4 @@
-# AutoResearch v0.2
+# AutoResearch v0.2.1
 
 在一台 Linux 服务器上把研究方向交给 Codex。研究员可以查阅论文与文档、下载公开项目和数据、安装依赖、编辑多文件工程、调试和提交异步实验。每次决策开启新会话，通过项目目录、研究笔记和实验档案接续。独立评审可以要求补测、暂时搁置或接受结论。
 
@@ -15,16 +15,26 @@ uv run python src/main.py submit examples/co2.md --name forecast --turns 12
 uv run python src/main.py work --models 1 --jobs 2
 ```
 
-`work` 前台运行，持续接收 `.lab/projects/` 下的新项目。另开终端使用以下命令。
+`work` 前台运行，持续接收 `.lab/projects/` 下的新项目。另开终端管理队列。
+
+## 项目管理
+
+用 `submit ideas/*.md --turns 12` 批量提交，每个文件单独建项，各有 12 轮预算。项目名取不带扩展名的文件名，单文件可用 `--name`。提交前检查空文件、重名和已有项目。
+
+`status` 列出队列中所有项目的状态、已用轮次与总预算、进展和核心发现。指定名称可只看一个项目。
 
 ```bash
 uv run python src/main.py status
+uv run python src/main.py status forecast
+cat .lab/projects/forecast/summary.md
 uv run python src/main.py pause forecast
 uv run python src/main.py guide forecast '报告各年份的误差，解释改进是否依赖少数年份。'
 uv run python src/main.py resume forecast --turns 18 --seconds 7200
 cat .lab/projects/forecast/report.md
 cat .lab/projects/forecast/library/notebook.md
 ```
+
+`resume --turns` 设置新的总轮数，可调高或调低，最低为已用轮数且至少为 1。用完轮次的项目显示 `active · 预算用尽`，已提交实验仍会收尾。恢复项目会同时启用调度。
 
 需要停止某个实验时，用 `cancel forecast 作业ID`，作业 ID 取自 `status`。暂停会阻止新派发，在途工作可收尾。指导在会话中到达时，旧决策留档，下一轮由研究员重新判断。搁置后可以补充指导并恢复。评审接受后项目结束，换目标或重新研究请用新项目名。
 
@@ -47,6 +57,12 @@ cat .lab/projects/forecast/library/notebook.md
 
 磁盘按目录表观大小定期检查，超过预算会终止或拒绝执行。写入突发、快照复制和控制器离线时可能超额。需要硬限制时用带配额的文件系统。每次交互 Shell 最长 180 秒，长计算通过正式实验提交。实验控制台合并输出上限 2 MiB，详细结果可写到 `/results`。
 
+## 读摘要与评审
+
+`summary.md` 用中文概括研究问题、进展、关键数据、排除的方案与原因、结论与可信度、下一步和需要协助的事项。研究和评审会话一并生成摘要，控制器补充状态和预算，全文含 Markdown 最多 500 字符。实验刚结束时先显示退出状态，下一轮再分析结果。沿摘要中的 `run-N` 查 `report.md` 的逐轮记录和原始输出。
+
+评审要求修改论述时可复用已有证据。明确要求补测后，研究员可提出异议、讨论替代设计。每项要求都须有之后成功完成且标明回应关系的实验，送审和终审必须共同引用该证据。实验是否回答问题由独立评审核查。
+
 ## 工作区与证据
 
 - `work/` 是研究员长期工程。开发容器提供 Bash、Git、uv、GCC/G++、curl、PDF 文本提取等工具。Python 包、编译产物和大数据集可放在持久目录 `/env`。可用 `LAB_UV_INDEX` 指定公开 Python 包索引。
@@ -58,7 +74,20 @@ cat .lab/projects/forecast/library/notebook.md
 
 ## 长期运行
 
-可用服务管理器托管 `work`，指定仓库工作目录和包含 uv、Docker、Codex 的 PATH。SIGTERM 或 Ctrl+C 停止派发并等待在途操作。只运行到空闲时用 `work --drain`。重启时保留项目目录和容器，控制器按已有 ID 接管、收集和清理。出现错误先查 `status`、对应轮次的 `agent.log` 和 `events.jsonl`，排除故障后恢复。
+同一队列只启动一个 `work`。临时后台运行可在仓库根目录执行以下命令。
+
+```bash
+mkdir -p .lab
+nohup .venv/bin/python -u src/main.py work --models 1 --jobs 2 >.lab/worker.log 2>&1 </dev/null &
+echo $! > .lab/worker.pid
+tail -f .lab/worker.log
+```
+
+用 `kill -TERM "$(cat .lab/worker.pid)"` 停止派发并等待在途操作完成。只运行到空闲时用 `work --drain`。长期运行可交给服务管理器，指定同一账户、仓库工作目录、包含 Docker 和 Codex 的 PATH，配置异常重启和足够长的停机等待时间。重启时保留项目目录和容器，控制器按原 ID 接管、收集和清理。
+
+容器状态查询失败时每约 15 秒重试。从首次失败起达到该实验的 `--seconds` 加 60 秒后，项目显示 `paused · 异常暂停` 并释放预留槽。用 `status 项目名` 查看原因和作业 ID，检查 Docker 和原容器后执行 `resume 项目名`。重新核对不消耗模型轮次。模型故障可查对应轮次的 `agent.log` 和 `events.jsonl`。
+
+从 v0.2 升级时先停止旧控制器，原镜像可复用。新控制器接管队列时重建摘要，旧记录没有中文摘要字段，下一次有效会话补齐。历史 `revise` 沿用原语义，未完成的补测请在恢复前用 `guide` 明确告知研究员。
 
 从 v0.1 升级前，先用旧版本收尾已经派发的单脚本作业。旧版的实验目录和数据库请保留。新任务使用 v0.2 镜像及独立目录。
 

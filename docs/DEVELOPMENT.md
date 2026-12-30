@@ -29,6 +29,7 @@ uv run python src/main.py work --drain
 uv run python src/main.py status "$name"
 uv run python src/main.py resume "$name" --turns 10
 uv run python src/main.py work --drain
+cat ".lab/projects/$name/summary.md"
 cat ".lab/projects/$name/report.md"
 ```
 
@@ -51,6 +52,10 @@ CO₂ 案例应重点核对每次预测能看到的数据、开发和留出期�
 3. 在研究和评审期间分别追加指导。旧决策应留档为 superseded。检查 park 可恢复、accept 只能在指导版本一致时结题。
 4. 分别验证状态查询失败后的自动重查、丢失容器的处理、定向取消、超时、磁盘与输出超限。检查排队后修改工作区不会改变冻结的实验内容。故障不得计入成功证据。
 5. 核对各项目运行记录和残留容器。停机后重新执行 `work --drain`，确认已结题和已耗尽预算的项目未再派发。
+
+6. 针对 retest 分别回放旧证据、无关联的新实验、失败补测和异议。核对研究员和评审共同引用成功补测后才可结题。纯改稿允许复用旧证据。
+7. 让一个作业持续查询失败直至异常暂停，验证另一项目取得执行槽。重启后人工恢复，核对原作业 ID 和已用轮数。
+8. 常驻时批量提交项目，暂停、指导、调整总轮数并恢复。核对 status、中文摘要与 report.md 中的轮次和测量值。
 
 ## 交接
 
