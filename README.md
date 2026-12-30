@@ -1,6 +1,8 @@
-# AutoReasearch
+# AutoResearch
 
 给出一个研究问题，让 Codex 根据实测数据修改实验，再由独立会话检查结论。M0 聚焦单机、单项目、Python 标准库能完成的 CPU 实验。
+
+当前为 M0 原型。开发入口见 [开发任务与验收](docs/DEVELOPMENT.md)，后续设计见 [目标架构](docs/ARCHITECTURE.md)。
 
 ## 运行
 
