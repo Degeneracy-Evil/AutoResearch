@@ -7,8 +7,8 @@
 - 检查保持只读，pre-commit 只检查 staged snapshot。提交前执行以下命令。
 
 ```bash
-uv run --locked python scripts/check.py
-uv run --locked python src/main.py
+uv run python scripts/check.py
+uv run python src/main.py
 ```
 
 ## 开发交接

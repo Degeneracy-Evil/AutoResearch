@@ -84,7 +84,7 @@ def test_overlapping_projects(tmp_path: Path) -> None:
     with database(tmp_path / "a") as db:
         assert db.execute("SELECT COUNT(*),output FROM turns").fetchone()[:] == (1, "done")
     with database(tmp_path / "b") as db:
-        assert db.execute("SELECT state FROM project").fetchone()[0] == "closed"
+        assert db.execute("SELECT state FROM project").fetchone()[0] == "paused"
 
 
 def test_recover_unsettled_job(tmp_path: Path) -> None:
@@ -130,3 +130,22 @@ def test_bad_project_does_not_stop_queue(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="not a database"):
         schedule(tmp_path, agent=agent)
     assert "finished" in (good / "report.md").read_text()
+
+
+def test_guidance_supersedes_park_and_park_can_resume(tmp_path: Path) -> None:
+    from main import database, project
+
+    def agent(_role: str, context: str, folder: Path) -> dict[str, str]:
+        if folder.name == "run-1":
+            with database(tmp_path) as db, db:
+                db.execute("INSERT INTO guidance(after_turn,note) VALUES(1,'reconsider')")
+        else:
+            assert "reconsider" in context
+        return {"action": "park", "note": "need input", "code": ""}
+
+    run(tmp_path, "test", 3, agent)
+    with database(tmp_path) as db:
+        assert project(db)["state"] == "paused"
+        assert [r[0] for r in db.execute("SELECT action FROM turns")] == ["superseded", "park"]
+    run(tmp_path, "test", 3, agent)
+    assert (tmp_path / "run-3").exists()

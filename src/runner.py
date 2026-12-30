@@ -98,6 +98,8 @@ def execute(folder: Path, cancelled: Callable[[], bool] = lambda: False) -> tupl
     container = lookup(name)
     if marker.exists() and not container and cancelled():
         return 130, "Container missing. Cancelled"
+    if marker.exists() and not container:
+        return 125, "Recorded container missing. Exit unknown. Job will not be repeated."
     if marker.exists() and marker.read_text() != container:
         raise RuntimeError(f"Missing or replaced container {name}. Refusing to repeat this job.")
     if not container:

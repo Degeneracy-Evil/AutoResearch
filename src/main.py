@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from time import sleep
+from time import sleep, time
 from uuid import uuid4
 
 from agents import decide
@@ -54,7 +54,7 @@ def prepare(root: Path, brief: str, limit: int, *, new: bool = False) -> None:
         )
         db.execute("CREATE TABLE IF NOT EXISTS guidance (id INTEGER PRIMARY KEY, after_turn INTEGER, note TEXT)")
         last = latest(db)
-        state = "closed" if last and last["action"] in {"accept", "park"} else "active"
+        state = "closed" if last and last["action"] == "accept" else "active"
         db.execute("INSERT OR IGNORE INTO project(id,state,budget) VALUES(1,?,?)", (state, limit))
         db.execute("UPDATE project SET budget=?", (limit,))
         db.execute("UPDATE project SET state='active',error='' WHERE state='paused'")
@@ -89,6 +89,8 @@ def recover(db: sqlite3.Connection, root: Path) -> None:
     with db:
         db.execute("UPDATE turns SET action='interrupted', note='Session interrupted' WHERE action='calling'")
         db.execute("CREATE TABLE IF NOT EXISTS failures (turn INTEGER, recorded TEXT, message TEXT)")
+        db.execute("""UPDATE project SET state='paused' WHERE state='closed'
+                    AND (SELECT action FROM turns ORDER BY id DESC LIMIT 1)='park'""")
     report(db, root)
 
 
@@ -100,9 +102,11 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
         if info["state"] != "active" or (last and last["id"] >= info["budget"]):
             return
         previous = db.execute(
-            "SELECT action FROM turns WHERE action!='interrupted' ORDER BY id DESC LIMIT 1"
+            "SELECT id,action FROM turns WHERE action!='interrupted' ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        role = "review" if previous and previous["action"] == "review" else "research"
+        revision, guided = db.execute("SELECT count(*),max(after_turn) FROM guidance").fetchone()
+        reviewing = previous and previous["action"] == "review" and (guided or 0) < previous["id"]
+        role = "review" if reviewing else "research"
         rows = db.execute("SELECT * FROM turns ORDER BY id DESC LIMIT 64").fetchall()[::-1]
         guidance = db.execute("SELECT note FROM guidance ORDER BY id DESC LIMIT 10").fetchall()
         turn = db.execute("INSERT INTO turns(role,action,note) VALUES(?,'calling','')", (role,)).lastrowid
@@ -128,10 +132,16 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
     elif action == "review" and (not evidence or evidence[0]["id"] != rows[-1]["id"] or not distinct(evidence)):
         action, note = "retry", "Need a successful follow-up and two distinct scripts with complete, concise output."
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT count(*) FROM guidance").fetchone()[0] != revision:
+            action, job = "superseded", None
+            note = "New guidance received during session. Reconsider before acting. Original note: " + note
         db.execute("UPDATE turns SET action=?,note=?,code=? WHERE id=?", (action, note, code, turn))
         db.execute("UPDATE project SET job=?,cancel=0", (job,))
-        if action in {"accept", "park"}:
+        if action == "accept":
             db.execute("UPDATE project SET state='closed'")
+        elif action == "park":
+            db.execute("UPDATE project SET state='paused'")
     print(root.name, turn, role, action, note, flush=True)
 
 
@@ -160,7 +170,7 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
                 output += "\nCancelled"
         publish(folder / "output.txt", output)
         db.execute("UPDATE turns SET action='experiment',status=?,output=? WHERE id=?", (status, output, turn))
-        db.execute("UPDATE project SET job=NULL, cancel=0, cleanup=?", (turn,))
+        db.execute("UPDATE project SET job=NULL, cancel=0, cleanup=?,error=''", (turn,))
     print(root.name, turn, "exit", status, flush=True)
 
 
@@ -193,6 +203,11 @@ def pending(root: Path, db: sqlite3.Connection) -> str | None:
         if row and row["action"] == "running":
             folder = root / f"run-{row['id']}"
             if (folder / "container.txt").exists() and not (folder / "state.json").exists():
+                failure = db.execute(
+                    "SELECT unixepoch(max(recorded)) FROM failures WHERE turn=?", (row["id"],)
+                ).fetchone()
+                if not failure[0] or time() - failure[0] >= 15:
+                    return "recover"
                 return "reserved"
         return None
     if info["cleanup"]:
@@ -322,13 +337,15 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
                 db.execute("UPDATE project SET budget=?", (args.turns,))
             db.execute("UPDATE project SET state='active',error='' WHERE state='paused'")
         elif command == "guide":
+            if info["state"] == "closed":
+                raise ValueError("project already accepted")
             if not args.note.strip() or len(args.note) > 2000:
                 raise ValueError("provide 1-2000 characters")
             db.execute("INSERT INTO guidance(after_turn,note) VALUES(?,?)", (turn, args.note))
         elif command == "cancel":
             if info["job"] != args.job:
                 raise ValueError("job no longer current")
-            db.execute("UPDATE project SET cancel=1")
+            db.execute("UPDATE project SET cancel=1,error=''")
         info = project(db)
         print(
             root.name,

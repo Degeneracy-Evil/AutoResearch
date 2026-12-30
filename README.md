@@ -9,10 +9,10 @@
 ```bash
 codex login status
 docker version
-uv sync --locked --dev --python python3.12
+uv sync --dev --python python3.12
 docker pull python:3.12-slim
-uv run --locked python src/main.py examples/topk.md --turns 2
-uv run --locked python src/main.py examples/topk.md --turns 10
+uv run python src/main.py examples/topk.md --turns 2
+uv run python src/main.py examples/topk.md --turns 10
 cat .lab/topk/report.md
 ```
 
@@ -21,8 +21,8 @@ cat .lab/topk/report.md
 ## 常驻队列
 
 ```bash
-uv run --locked python src/main.py submit examples/topk.md --name selection --turns 10
-uv run --locked python src/main.py work --models 1 --jobs 2
+uv run python src/main.py submit examples/topk.md --name selection --turns 10
+uv run python src/main.py work --models 1 --jobs 2
 ```
 
 `work` 在前台监看 `.lab/projects/`，运行期间可继续提交。每个项目最多一个在途任务。模型和 Docker 并发上限分别由 `--models` 和 `--jobs` 控制，默认各 1。精细计时时建议只开一个实验槽。直接运行的项目独立于队列。
@@ -30,12 +30,12 @@ uv run --locked python src/main.py work --models 1 --jobs 2
 另开终端管理项目。指导会追加到记录，下一次会话读取最近十条。暂停会阻止新派发，允许在途工作收尾。取消只针对指定作业，后续轮次仍可继续。
 
 ```bash
-uv run --locked python src/main.py status
-uv run --locked python src/main.py pause selection
-uv run --locked python src/main.py guide selection '请说明重复元素如何影响正确性检查。'
-uv run --locked python src/main.py resume selection --turns 15
+uv run python src/main.py status
+uv run python src/main.py pause selection
+uv run python src/main.py guide selection '请说明重复元素如何影响正确性检查。'
+uv run python src/main.py resume selection --turns 15
 # 需要取消时，从 status 复制当前 lab- 开头的作业 ID
-uv run --locked python src/main.py cancel selection lab-替换为实际ID
+uv run python src/main.py cancel selection lab-替换为实际ID
 cat .lab/projects/selection/report.md
 ```
 
