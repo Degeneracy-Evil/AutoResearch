@@ -71,7 +71,7 @@ wheels = [
 ]
 
 [[package]]
-name = "base-py"
+name = "autoreasearch"
 version = "0.1.0"
 source = { virtual = "." }
 
