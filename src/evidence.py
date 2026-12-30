@@ -1,44 +1,72 @@
-"""Select complete recent evidence for fresh model sessions."""
+"""Durable notebook, searchable archive and claim-to-run checks."""
 
-import ast
 import json
+import re
 import sqlite3
-from collections.abc import Sequence
+from pathlib import Path
 
-MAX_TRANSCRIPT = 96_000
-MAX_OUTPUT_CHARS = 24_000
+from runner import Limits, publish
 
 
-def transcript(brief: str, rows: Sequence[sqlite3.Row], guidance: str = "") -> tuple[str, list[sqlite3.Row]]:
-    history = []
-    evidence = []
-    remaining = MAX_TRANSCRIPT
-    for row in reversed(rows):
+def refresh(db: sqlite3.Connection, root: Path) -> None:
+    """Rebuild the human and agent views from committed decisions, including failures."""
+    library = root / "library"
+    current = db.execute("SELECT body FROM notebook ORDER BY turn DESC LIMIT 1").fetchone()
+    if current:
+        publish(library / "notebook.md", current[0])
+    guidance = db.execute("SELECT * FROM guidance ORDER BY id")
+    index = [(root / "idea.md").read_text(), "## Guidance"]
+    index.extend(f"After run-{g['after_turn']}: {g['note']}" for g in guidance)
+    index.append("## Ledger")
+    report = []
+    for row in db.execute("SELECT id,role,action,note,status FROM turns ORDER BY id"):
+        turn = row["id"]
+        title = f"## run-{turn} · {row['role']} · {row['action']}"
+        if row["status"] is not None:
+            title += f" · exit {row['status']}"
+        index.append(f"{title}\n\n{row['note']}")
+        if row["status"] is not None:
+            title += f" · [output](run-{turn}/output.txt)"
+            if (library / f"run-{turn}").exists():
+                title += f" · [evidence](library/run-{turn}/)"
+        report.append(f"{title}\n\n{row['note']}")
+    publish(library / "index.md", "\n\n".join(index))
+    publish(root / "report.md", "\n\n".join(report) + "\n")
+
+
+def transcript(db: sqlite3.Connection, root: Path, turn: int) -> str:
+    guidance = [dict(r) for r in db.execute("SELECT * FROM guidance ORDER BY id")]
+    current = db.execute("SELECT body FROM notebook ORDER BY turn DESC LIMIT 1").fetchone()
+    recent = []
+    for row in db.execute("SELECT * FROM turns WHERE id<? ORDER BY id DESC LIMIT 6", (turn,)):
         record = dict(row)
+        record["command"] = record.pop("code")
         output = record["output"] or ""
-        if len(output) > MAX_OUTPUT_CHARS:
-            record["output"] = output[:2000] + "\n[... omitted ...]\n" + output[-2000:]
+        if len(output) > 24000:
+            record["output"] = output[:2000] + "\n[see full output in /library]\n" + output[-2000:]
             record["incomplete"] = True
-        size = len(json.dumps(record, ensure_ascii=False))
-        if size > remaining:
-            history.append({"omitted_through_run": row["id"]})
-            break
-        remaining -= size
-        history.append(record)
-        if row["status"] == 0 and not record.get("incomplete"):
-            evidence.append(row)
-    else:
-        if rows and rows[0]["id"] > 1:
-            history.append({"omitted_through_run": rows[0]["id"] - 1})
-    payload = {"idea": brief, "guidance": guidance, "history": history[::-1]}
-    return json.dumps(payload, ensure_ascii=False), evidence
+        recent.append(record)
+    return json.dumps(
+        {
+            "goal": (root / "idea.md").read_text(),
+            "guidance": guidance,
+            "memory": current[0] if current else "",
+            "turn": turn,
+            "limits": vars(Limits.load(root)),
+            "recent": recent[::-1],
+        },
+        ensure_ascii=False,
+    )
 
 
-def distinct(evidence: list[sqlite3.Row]) -> bool:
-    scripts = set()
-    for row in evidence:
-        try:
-            scripts.add(ast.dump(ast.parse(row["code"])))
-        except (SyntaxError, ValueError, RecursionError):
+def supported(db: sqlite3.Connection, references: str) -> bool:
+    """Verify citations, leaving scientific sufficiency to an independent reviewer."""
+    for name in references.split(","):
+        match = re.fullmatch(r"run-([1-9][0-9]*)", name.strip())
+        if not match:
             return False
-    return len(scripts) >= 2
+        if not db.execute(
+            "SELECT 1 FROM turns WHERE id=? AND action='experiment' AND status=0", (match[1],)
+        ).fetchone():
+            return False
+    return True

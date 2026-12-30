@@ -25,10 +25,11 @@ def test_loop(tmp_path: Path) -> None:
         action, note, code = next(replies)
         if note == "paired samples":
             assert "unequal inputs" in context
-        return {"action": action, "note": note, "code": code}
+        ids = "run-1,run-2" if folder.name == "run-3" else "run-5"
+        return {"action": action, "note": note, "command": code, "references": ids}
 
     def runner(folder: Path) -> tuple[int, str]:
-        return 0, (folder / "experiment.py").read_text()[6:-1]
+        return 0, (folder / "command.sh").read_text()[6:-1]
 
     run(tmp_path, "test", 3, agent, runner)
     run(tmp_path, "test", 10, agent, runner)
@@ -37,7 +38,7 @@ def test_loop(tmp_path: Path) -> None:
     assert "supported" in (tmp_path / "report.md").read_text()
 
 
-def test_review_requires_visible_distinct_successes(tmp_path: Path) -> None:
+def test_review_requires_valid_run_references(tmp_path: Path) -> None:
     scripts = iter(["print(1)", "# changed\nprint(1)", "", "print(2)", "", "print(3)", "", "print(4)", "", ""])
     results = iter([(0, "first"), (0, "first"), (7, "ticket 42"), (0, "x" * 30000), (0, "last")])
     roles = []
@@ -50,11 +51,13 @@ def test_review_requires_visible_distinct_successes(tmp_path: Path) -> None:
             assert '"incomplete": true' in context
         code = next(scripts)
         action = "accept" if role == "review" else "experiment" if code else "review"
-        return {"action": action, "note": "case", "code": code}
+        refs = {"run-3": "", "run-5": "run-1,run-4", "run-7": "run-99"}.get(folder.name, "run-6,run-8")
+        return {"action": action, "note": "case", "command": code, "references": refs}
 
     run(tmp_path, "test", 10, agent, lambda _: next(results))
     assert roles == ["research"] * 9 + ["review"]
     assert (tmp_path / "run-6/output.txt").read_text() == "x" * 30000
+    assert (tmp_path / "library/run-6/output.txt").read_text() == "x" * 30000
 
 
 def test_overlapping_projects(tmp_path: Path) -> None:
@@ -71,8 +74,8 @@ def test_overlapping_projects(tmp_path: Path) -> None:
         if folder.parent.name == "b":
             assert running.wait(5)
             other_session.set()
-            return {"action": "park", "note": "blocked", "code": ""}
-        return {"action": "experiment", "note": "long experiment", "code": "print(1)"}
+            return {"action": "park", "note": "blocked", "command": ""}
+        return {"action": "experiment", "note": "long experiment", "command": "print(1)"}
 
     def runner(_folder: Path) -> tuple[int, str]:
         running.set()
@@ -95,7 +98,7 @@ def test_recover_unsettled_job(tmp_path: Path) -> None:
     attempts = []
 
     def agent(_role: str, _context: str, _folder: Path) -> dict[str, str]:
-        return {"action": "experiment", "note": "run", "code": "print(1)"}
+        return {"action": "experiment", "note": "run", "command": "print(1)"}
 
     def runner(folder: Path) -> tuple[int, str]:
         attempts.append((folder / "job.txt").read_text())
@@ -125,7 +128,7 @@ def test_bad_project_does_not_stop_queue(tmp_path: Path) -> None:
 
     def agent(_role: str, _context: str, folder: Path) -> dict[str, str]:
         assert folder.parent == good
-        return {"action": "park", "note": "finished", "code": ""}
+        return {"action": "park", "note": "finished", "command": ""}
 
     with pytest.raises(RuntimeError, match="not a database"):
         schedule(tmp_path, agent=agent)
@@ -141,7 +144,7 @@ def test_guidance_supersedes_park_and_park_can_resume(tmp_path: Path) -> None:
                 db.execute("INSERT INTO guidance(after_turn,note) VALUES(1,'reconsider')")
         else:
             assert "reconsider" in context
-        return {"action": "park", "note": "need input", "code": ""}
+        return {"action": "park", "note": "need input", "command": ""}
 
     run(tmp_path, "test", 3, agent)
     with database(tmp_path) as db:
@@ -149,3 +152,33 @@ def test_guidance_supersedes_park_and_park_can_resume(tmp_path: Path) -> None:
         assert [r[0] for r in db.execute("SELECT action FROM turns")] == ["superseded", "park"]
     run(tmp_path, "test", 3, agent)
     assert (tmp_path / "run-3").exists()
+
+
+def test_new_guidance_invalidates_acceptance(tmp_path: Path) -> None:
+    from main import database, project
+
+    def agent(role: str, context: str, folder: Path) -> dict[str, str]:
+        if folder.name == "run-1":
+            (tmp_path / "work/method.R").write_text("first")
+            return {"action": "experiment", "note": "collect", "command": "Rscript method.R", "memory": "open issue"}
+        assert "open issue" in context
+        if folder.name == "run-2":
+            (tmp_path / "work/method.R").write_text("second")
+            return {"action": "review", "note": "result", "command": "", "references": "run-1"}
+        if role == "review":
+            with database(tmp_path) as db, db:
+                db.execute("INSERT INTO guidance(after_turn,note) VALUES(3,'measure variance')")
+            return {"action": "accept", "note": "ok", "command": "", "references": "run-1"}
+        assert "measure variance" in context
+        return {"action": "continue", "note": "replan", "command": ""}
+
+    run(tmp_path, "test", 4, agent, lambda _: (0, "measured"))
+    with database(tmp_path) as db:
+        assert project(db)["state"] == "active"
+        assert [r[0] for r in db.execute("SELECT action FROM turns")] == [
+            "experiment",
+            "review",
+            "superseded",
+            "continue",
+        ]
+    assert (tmp_path / "library/run-1/source/method.R").read_text() == "first"

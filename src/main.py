@@ -15,8 +15,8 @@ from time import sleep, time
 from uuid import uuid4
 
 from agents import decide
-from evidence import distinct, transcript
-from runner import cleanup, execute, publish
+from evidence import refresh, supported, transcript
+from runner import Limits, cleanup, execute, freeze, publish, remove_session
 
 Agent = Callable[[str, str, Path], dict[str, str]]
 Runner = Callable[[Path], tuple[int, str]]
@@ -31,7 +31,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
         yield db
 
 
-def prepare(root: Path, brief: str, limit: int, *, new: bool = False) -> None:
+def prepare(root: Path, brief: str, limit: int, *, new: bool = False, limits: Limits | None = None) -> None:
     if not brief.strip() or limit < 1:
         raise ValueError("provide a nonempty idea and a positive total turn limit")
     root.mkdir(parents=True, exist_ok=not new, mode=0o700)
@@ -39,6 +39,8 @@ def prepare(root: Path, brief: str, limit: int, *, new: bool = False) -> None:
         raise ValueError("use resume for queued projects")
     with (root / "lock").open("a") as lock, database(root) as db, db:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not (root / "resources.json").exists():
+            (limits or Limits()).save(root)
         idea = root / "idea.md"
         if idea.exists() and idea.read_text() != brief:
             raise ValueError("idea changed, use a new project directory")
@@ -74,24 +76,19 @@ def project(db: sqlite3.Connection) -> sqlite3.Row:
     return row
 
 
-def report(db: sqlite3.Connection, root: Path) -> None:
-    parts = []
-    for row in db.execute("SELECT id,role,action,note,status FROM turns ORDER BY id"):
-        turn = row["id"]
-        title = f"## run-{turn} · {row['role']} · {row['action']}"
-        if row["status"] is not None:
-            title += f" · exit {row['status']} · [code](run-{turn}/experiment.py) · [output](run-{turn}/output.txt)"
-        parts.append(f"{title}\n\n{row['note']}")
-    publish(root / "report.md", "\n\n".join(parts) + "\n")
-
-
 def recover(db: sqlite3.Connection, root: Path) -> None:
+    for name in ("work", "env", "library"):
+        (root / name).mkdir(exist_ok=True)
+    row = latest(db)
+    if row and row["action"] == "calling":
+        remove_session(root / f"run-{row['id']}")
     with db:
+        db.execute("CREATE TABLE IF NOT EXISTS notebook (turn INTEGER PRIMARY KEY,body TEXT)")
         db.execute("UPDATE turns SET action='interrupted', note='Session interrupted' WHERE action='calling'")
         db.execute("CREATE TABLE IF NOT EXISTS failures (turn INTEGER, recorded TEXT, message TEXT)")
         db.execute("""UPDATE project SET state='paused' WHERE state='closed'
                     AND (SELECT action FROM turns ORDER BY id DESC LIMIT 1)='park'""")
-    report(db, root)
+    refresh(db, root)
 
 
 def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
@@ -107,36 +104,33 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
         revision, guided = db.execute("SELECT count(*),max(after_turn) FROM guidance").fetchone()
         reviewing = previous and previous["action"] == "review" and (guided or 0) < previous["id"]
         role = "review" if reviewing else "research"
-        rows = db.execute("SELECT * FROM turns ORDER BY id DESC LIMIT 64").fetchall()[::-1]
-        guidance = db.execute("SELECT note FROM guidance ORDER BY id DESC LIMIT 10").fetchall()
         turn = db.execute("INSERT INTO turns(role,action,note) VALUES(?,'calling','')", (role,)).lastrowid
     folder = root / f"run-{turn}"
     folder.mkdir()
-    brief = (root / "idea.md").read_text()
-    prompt, evidence = transcript(brief, rows, "\n".join(g["note"] for g in reversed(guidance)))
-    reply = agent(role, prompt, folder)
+    assert turn is not None
+    reply = agent(role, transcript(db, root, turn), folder)
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
-    action, note, code = reply["action"], reply["note"], reply["code"]
+    action, note, command = reply["action"], reply["note"], reply["command"]
     job = None
-    if action == "accept" and not distinct(evidence):
-        action, note = "revise", "Insufficient complete evidence in review context. Rerun concisely."
+    if action in {"accept", "review"} and not supported(db, reply.get("references", "")):
+        action = "revise" if role == "review" else "retry"
+        note = "Cite existing successful experiments using run-N references."
     if action == "experiment":
-        if len(code.encode()) > 45000 or "\0" in code:
-            action, note = "retry", "Provide a valid script under 45000 UTF-8 bytes."
-            code = ""
+        if len(command.encode()) > 45000 or "\0" in command:
+            action, note, command = "retry", "Use a short Bash entry point in /work.", ""
         else:
             job = f"lab-{uuid4().hex}"
-            publish(folder / "experiment.py", code)
+            freeze(folder, command)
             publish(folder / "job.txt", job)
             action = "queued"
-    elif action == "review" and (not evidence or evidence[0]["id"] != rows[-1]["id"] or not distinct(evidence)):
-        action, note = "retry", "Need a successful follow-up and two distinct scripts with complete, concise output."
     with db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT count(*) FROM guidance").fetchone()[0] != revision:
             action, job = "superseded", None
             note = "New guidance received during session. Reconsider before acting. Original note: " + note
-        db.execute("UPDATE turns SET action=?,note=?,code=? WHERE id=?", (action, note, code, turn))
+        elif role == "research" and (body := reply.get("memory", "").strip()):
+            db.execute("INSERT INTO notebook VALUES (?,?)", (turn, body))
+        db.execute("UPDATE turns SET action=?,note=?,code=? WHERE id=?", (action, note, command, turn))
         db.execute("UPDATE project SET job=?,cancel=0", (job,))
         if action == "accept":
             db.execute("UPDATE project SET state='closed'")
@@ -156,7 +150,8 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
         turn = row["id"]
         db.execute("UPDATE turns SET action='running' WHERE id=?", (turn,))
     folder = root / f"run-{turn}"
-    if (folder / "job.txt").read_text() != info["job"] or (folder / "experiment.py").read_text() != row["code"]:
+    archive = root / "library" / folder.name
+    if (folder / "job.txt").read_text() != info["job"] or (archive / "command.sh").read_text() != row["code"]:
         raise RuntimeError("Job files changed after submission")
     if runner is None:
         status, output = execute(folder, lambda: bool(project(db)["cancel"]))
@@ -169,6 +164,10 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
             if not output.endswith("Cancelled"):
                 output += "\nCancelled"
         publish(folder / "output.txt", output)
+        publish(archive / "output.txt", output)
+        publish(archive / "exit.txt", str(status))
+        if (folder / "state.json").exists():
+            publish(archive / "state.json", (folder / "state.json").read_bytes())
         db.execute("UPDATE turns SET action='experiment',status=?,output=? WHERE id=?", (status, output, turn))
         db.execute("UPDATE project SET job=NULL, cancel=0, cleanup=?,error=''", (turn,))
     print(root.name, turn, "exit", status, flush=True)
@@ -193,7 +192,7 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None) -> None:
                 db.execute("UPDATE turns SET action='interrupted',note=? WHERE action='calling'", (message,))
             print(root, message, file=sys.stderr, flush=True)
         if task != "cleanup":
-            report(db, root)
+            refresh(db, root)
 
 
 def pending(root: Path, db: sqlite3.Connection) -> str | None:
@@ -377,6 +376,12 @@ def main() -> None:
     for command in ("run", "submit"):
         sub = commands.add_parser(command)
         sub.add_argument("idea", type=Path)
+        sub.add_argument("--cpus", type=float, default=Limits.cpus)
+        sub.add_argument("--memory", type=positive, default=Limits.memory, help="MiB")
+        sub.add_argument("--disk", type=positive, default=Limits.disk, help="project MiB")
+        sub.add_argument("--seconds", type=positive, default=Limits.seconds, help="job duration")
+        sub.add_argument("--session", type=positive, default=Limits.session, help="model session seconds")
+        sub.add_argument("--image", default=Limits.image)
         sub.add_argument("--turns", type=positive, default=10, help="total model turn cap")
         if command == "run":
             sub.add_argument("--project", type=Path)
@@ -400,10 +405,16 @@ def main() -> None:
         argv.insert(0, "run")
     args = parser.parse_args(argv)
     try:
+        if args.command in {"submit", "run"}:
+            if not 0 < args.cpus < float("inf"):
+                raise ValueError("cpus must be positive and finite")
+            limits = Limits(args.cpus, args.memory, args.disk, args.seconds, args.session, args.image)
         if not args.command:
             parser.print_help()
         elif args.command == "run":
-            run(args.project or Path(".lab") / args.idea.stem, args.idea.read_text(), args.turns)
+            root = args.project or Path(".lab") / args.idea.stem
+            prepare(root, args.idea.read_text(), args.turns, limits=limits)
+            schedule(root, single=True)
         elif args.command == "work":
             schedule(QUEUE, watch=not args.drain, models=args.models, jobs=args.jobs)
         elif args.command == "status" and not args.name:
@@ -417,7 +428,7 @@ def main() -> None:
             if not name or name in {".", ".."} or Path(name).name != name:
                 raise ValueError("provide a project name without path separators")
             if args.command == "submit":
-                prepare(QUEUE / name, args.idea.read_text(), args.turns, new=True)
+                prepare(QUEUE / name, args.idea.read_text(), args.turns, new=True, limits=limits)
             else:
                 control(QUEUE / name, args.command, args)
     except ERRORS as exc:

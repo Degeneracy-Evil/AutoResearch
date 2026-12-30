@@ -1,34 +1,33 @@
-"""One named Docker container per durable job. Keep it until SQLite commits."""
+"""Isolated development sessions and recoverable, named Docker jobs."""
 
 import base64
 import json
+import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
+from uuid import uuid4
 
-IMAGE = "python:3.12-slim"
-MAX_OUTPUT = 256 * 1024
-# Run the watchdog inside Docker so controller death cannot remove the deadline.
-# Read one extra byte so an output overflow is distinguishable from a clean EOF.
-SUPERVISOR = """
-import base64, os, subprocess, sys
-code = base64.b64decode(os.environ.pop("LAB_SOURCE")).decode()
-child = subprocess.Popen([sys.executable, "-I", "-B", "-u", "-c", code],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-left = int(sys.argv[1]) + 1
-while left:
-    block = child.stdout.read1(min(left, 16384))
-    if not block:
-        break
-    sys.stdout.buffer.write(block)
-    left -= len(block)
-if left == 0:
-    child.kill()
-    sys.exit(124)
-status = child.wait()
-sys.exit(status if status >= 0 else 128 - status)
-"""
+
+@dataclass(frozen=True)
+class Limits:
+    cpus: float = 2
+    memory: int = 4096
+    disk: int = 16384
+    seconds: int = 3600
+    session: int = 1800
+    image: str = "autoresearch:0.2"
+
+    @classmethod
+    def load(cls, root: Path) -> "Limits":
+        path = root / "resources.json"
+        return cls(**json.loads(path.read_text())) if path.exists() else cls()
+
+    def save(self, root: Path) -> None:
+        publish(root / "resources.json", json.dumps(asdict(self), indent=2))
 
 
 def publish(path: Path, data: str | bytes) -> None:
@@ -48,79 +47,176 @@ def lookup(name: str) -> str:
     return docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").decode().strip()
 
 
-def create(folder: Path, name: str) -> str:
-    image = docker("image", "inspect", "--format", "{{.Id}}", IMAGE).decode().strip()
+def disk_usage(root: Path) -> int:
+    # Do not follow links created by the researcher. Includes frozen evidence.
+    return int(subprocess.check_output(["du", "-sb", "--", root], timeout=60).split(maxsplit=1)[0])
+
+
+def options(root: Path, limits: Limits, *, review: bool = False) -> list[str]:
+    args = [
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=512",
+        f"--memory={limits.memory}m",
+        f"--memory-swap={limits.memory}m",
+        f"--cpus={limits.cpus}",
+        f"--ulimit=fsize={limits.disk * 1048576}",
+        f"--user={os.getuid()}:{os.getgid()}",
+        "--tmpfs=/tmp:size=512m",
+        "--workdir=/work",
+    ]
+    if review:
+        args.extend(["--network=none", "--env=HOME=/tmp"])
+    else:
+        args.extend(["-v", f"{root.resolve()}/env:/env"])
+        index = os.getenv("LAB_UV_INDEX")
+        if index:
+            args.extend(["-e", f"UV_DEFAULT_INDEX={index}", "-e", f"PIP_INDEX_URL={index}"])
+    args.extend(["-v", f"{root.resolve()}/work:/work" + (":ro" if review else "")])
+    return args
+
+
+def remove_session(folder: Path) -> None:
+    marker = folder / "session.txt"
+    if marker.is_file() and (container := lookup(marker.read_text())):
+        docker("rm", "-f", container)
+
+
+@contextmanager
+def workspace(folder: Path, review: bool) -> Iterator[str]:
+    root = folder.parent
+    limits = Limits.load(root)
+    if not review and disk_usage(root) > limits.disk * 1048576:
+        raise RuntimeError("Project exceeds disk budget")
+    name = f"lab-session-{uuid4().hex}"
+    publish(folder / "session.txt", name)
+    image = docker("image", "inspect", "--format", "{{.Id}}", limits.image).decode().strip()
     publish(folder / "image.txt", image)
-    source = base64.b64encode((folder / "experiment.py").read_bytes())
-    return (
+    try:
         docker(
-            "create",
+            "run",
+            "-d",
             "--name",
             name,
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit=64",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--cpus=1",
-            "--user=65534:65534",
-            "--tmpfs=/tmp:size=64m",
-            "--log-driver=local",
-            # Allow per-line metadata even for a stream of single-byte lines.
-            "--log-opt=max-size=32m",
-            "--log-opt=max-file=1",
-            "--log-opt=compress=false",
-            "--env-file=/dev/stdin",
+            *options(root, limits, review=review),
+            "-v",
+            f"{root.resolve()}/library:/library:ro",
+            "-v",
+            f"{Path(__file__).resolve().with_name('shell.py')}:/shell.py:ro",
+            "--log-driver=none",
             image,
-            "timeout",
-            "-s",
-            "KILL",
-            "120",
-            "python",
-            "-I",
-            "-B",
-            "-u",
-            "-c",
-            SUPERVISOR,
-            str(MAX_OUTPUT),
-            data=b"LAB_SOURCE=" + source + b"\n",
+            "sleep",
+            str(limits.session + 60),
         )
-        .decode()
-        .strip()
+        yield name
+    finally:
+        remove_session(folder)
+
+
+def freeze(folder: Path, command: str) -> None:
+    root = folder.parent
+    archive = root / "library" / folder.name
+    archive.mkdir()
+    publish(archive / "command.sh", command)
+    publish(folder / "command.sh", command)
+    if (folder / "image.txt").exists():
+        publish(archive / "image.txt", (folder / "image.txt").read_bytes())
+    Limits.load(root).save(archive)
+    # Copy only project sources. Reusable environments and datasets live in /env.
+    subprocess.run(["cp", "-a", "--reflink=auto", root / "work", archive / "source"], check=True)
+    (archive / "results").mkdir()
+
+
+# The watchdog and byte cap survive controller death. Detailed results go to /results.
+MAX_OUTPUT = 2 * 1024 * 1024
+SUPERVISOR = """
+import base64, os, subprocess, sys
+command = base64.b64decode(os.environ.pop("LAB_COMMAND")).decode()
+child = subprocess.Popen(["bash", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+left = int(sys.argv[1]) + 1
+while left:
+    block = child.stdout.read1(min(left, 16384))
+    if not block:
+        break
+    sys.stdout.buffer.write(block)
+    left -= len(block)
+if left == 0:
+    child.kill()
+    sys.exit(124)
+status = child.wait()
+sys.exit(status if status >= 0 else 128 - status)
+"""
+
+
+def create(folder: Path, name: str) -> str:
+    root = folder.parent
+    archive = root / "library" / folder.name
+    limits = Limits.load(archive)
+    image = (archive / "image.txt").read_text()
+    command = base64.b64encode((archive / "command.sh").read_bytes())
+    result = docker(
+        "create",
+        "--name",
+        name,
+        *options(root, limits),
+        "-v",
+        f"{archive.resolve()}/results:/results",
+        "--log-driver=local",
+        "--log-opt=max-size=128m",
+        "--log-opt=max-file=1",
+        "--log-opt=compress=false",
+        "--env-file=/dev/stdin",
+        image,
+        "timeout",
+        "-s",
+        "KILL",
+        str(limits.seconds),
+        "python",
+        "-I",
+        "-B",
+        "-u",
+        "-c",
+        SUPERVISOR,
+        str(MAX_OUTPUT),
+        data=b"LAB_COMMAND=" + command + b"\n",
     )
+    return result.decode().strip()
 
 
 def execute(folder: Path, cancelled: Callable[[], bool] = lambda: False) -> tuple[int, str]:
     name = (folder / "job.txt").read_text()
     marker = folder / "container.txt"
     container = lookup(name)
-    if marker.exists() and not container and cancelled():
-        return 130, "Container missing. Cancelled"
-    if marker.exists() and not container:
-        return 125, "Recorded container missing. Exit unknown. Job will not be repeated."
     if marker.exists() and marker.read_text() != container:
-        raise RuntimeError(f"Missing or replaced container {name}. Refusing to repeat this job.")
+        return 125, "Recorded container missing or replaced. Exit unknown. Job will not be repeated."
     if not container:
         if cancelled():
             return 130, "Cancelled before creation"
         container = create(folder, name)
-    publish(marker, container)
+    if not marker.exists():
+        publish(marker, container)
+    limits = Limits.load(folder.parent)
+    check = 0.0
+    over = folder / "disk-exceeded"
     while True:
         state = json.loads(docker("inspect", "--format", "{{json .State}}", container))
         phase = state["Status"]
         if phase == "exited":
             break
-        if cancelled():
+        if monotonic() >= check:
+            if disk_usage(folder.parent) > limits.disk * 1048576:
+                publish(over, "Disk budget exceeded")
+            check = monotonic() + 5
+        if cancelled() or over.exists():
             if phase == "created":
-                return 130, "Cancelled before start"
+                return (125, over.read_text()) if over.exists() else (130, "Cancelled before start")
             docker("kill", container)
         elif phase == "created":
             docker("start", container)
         elif phase != "running":
             raise RuntimeError(f"{name} has unexpected state {phase}")
-        sleep(0.5)
+        sleep(1)
 
     publish(folder / "state.json", json.dumps(state, indent=2))
     raw = docker("logs", container)
@@ -128,13 +224,15 @@ def execute(folder: Path, cancelled: Callable[[], bool] = lambda: False) -> tupl
     output = raw[:MAX_OUTPUT].decode(errors="replace")
     if cancelled():
         return 130, output + "\nCancelled"
+    if over.exists() or disk_usage(folder.parent) > limits.disk * 1048576:
+        return 125, output + "\nDisk budget exceeded"
     if len(raw) > MAX_OUTPUT:
         return 124, output + "\nExperiment exceeded output limit"
     status = int(state["ExitCode"])
     if state["OOMKilled"]:
         return 137, output + "\nOut of memory"
     if status == 137:
-        output += "\nKilled (120 s deadline or SIGKILL)"
+        output += f"\nKilled ({limits.seconds} s deadline or SIGKILL)"
     return status, output
 
 
