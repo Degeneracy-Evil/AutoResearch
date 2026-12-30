@@ -239,3 +239,128 @@ def test_methods_review_is_context_not_a_measurement(tmp_path: Path) -> None:
         assert supported(db, "run-1,run-2")
         assert not supported(db, "run-2")
         assert not supported(db, "run-1,run-2,run-3")
+
+
+def test_blocking_questions_survive_restart_and_manual_pause(tmp_path: Path) -> None:
+    from argparse import Namespace
+
+    import questions
+    from main import control, database, pending, prepare, project, schedule
+
+    root = tmp_path / "study"
+    prepare(root, "unclear", 3, new=True)
+    calls = []
+
+    def ask(role: str, context: str, folder: Path) -> dict[str, object]:
+        calls.append(role)
+        if folder.name == "run-1":
+            prompts = [
+                dict.fromkeys(questions.FIELDS, "") | {"kind": "blocking", "question": q} for q in ("goal", "data")
+            ]
+            return {"action": "wait", "command": "", "note": "need input", "questions": prompts}
+        assert "intent" in context and "dataset" in context
+        return {"action": "park", "command": "", "note": "done"}
+
+    schedule(tmp_path, agent=ask)
+    schedule(tmp_path, agent=ask)
+    with database(root) as db, db:
+        assert project(db)["state"] == "waiting" and calls == ["research"]
+        first, second = questions.history(db)
+        assert questions.answer(db, {first["id"]: "intent"}) == 1
+        assert pending(root, db) is None
+    control(root, "pause", Namespace())
+    with database(root) as db, db:
+        assert questions.answer(db, {second["id"]: "dataset"}) == 1
+        assert project(db)["state"] == "paused"
+        assert pending(root, db) is None
+    control(root, "resume", Namespace(turns=None))
+    schedule(tmp_path, agent=ask)
+    assert calls == ["research", "research"]
+
+
+def test_answer_during_review_and_self_resolution(tmp_path: Path) -> None:
+    import json
+
+    import questions
+    from main import database, project
+
+    def agent(role: str, context: str, folder: Path) -> dict[str, object]:
+        items = json.loads(context)["human_questions"]
+        if folder.name == "run-1":
+            prompts = [
+                dict.fromkeys(questions.FIELDS, "")
+                | {"kind": "optional", "question": q, "recommendation": "A", "assumption": "A"}
+                for q in ("scope", "unit", "audience")
+            ]
+            return {"action": "experiment", "note": "measure", "command": "echo A", "questions": prompts}
+        if folder.name == "run-3":
+            assert role == "review"
+            with database(tmp_path) as db, db:
+                questions.answer(db, {items[0]["id"]: "B"})
+            return {"action": "accept", "note": "old", "references": "run-1", "command": ""}
+        if folder.name == "run-4":
+            assert role == "research" and items[0]["response"] == "B" and "superseded" in context
+            return {
+                "action": "review",
+                "note": "updated",
+                "references": "run-1",
+                "command": "",
+                "resolutions": [{"id": items[1]["id"], "reason": "unit in metadata"}],
+            }
+        return {
+            "action": "accept" if role == "review" else "review",
+            "note": "ok",
+            "references": "run-1",
+            "command": "",
+        }
+
+    run(tmp_path, "experiment", 6, agent, lambda _: (0, "observed"))
+    with database(tmp_path) as db:
+        assert project(db)["state"] == "closed"
+        assert [q["status"] for q in questions.history(db)] == ["answered", "resolved", "archived"]
+        assert db.execute("SELECT count(*) FROM turns").fetchone()[0] == 5
+
+
+def test_review_wait_and_batch_replay(tmp_path: Path) -> None:
+    import sys
+    from unittest.mock import patch
+
+    import pytest
+
+    import questions
+    from main import database, main, pending, prepare, project, schedule
+
+    queue = tmp_path / "queue"
+    for name in ("first", "second"):
+        prepare(queue / name, "measure", 5, new=True)
+
+    def ask(role: str, _context: str, folder: Path) -> dict[str, object]:
+        if role == "review":
+            q = dict.fromkeys(questions.FIELDS, "") | {"kind": "blocking", "question": "Which target?"}
+            return {"action": "wait", "command": "", "note": "target unknown", "questions": [q]}
+        if folder.name == "run-1":
+            return {"action": "experiment", "command": "echo 1", "note": "measure"}
+        return {"action": "review", "command": "", "references": "run-1", "note": "measured"}
+
+    def cli(*args: str) -> None:
+        with patch("main.QUEUE", queue), patch.object(sys, "argv", ["lab", *args]):
+            main()
+
+    schedule(queue, agent=ask, runner=lambda _: (0, "1"))
+    sheet = tmp_path / "sheet.md"
+    cli("questions", "--export", str(sheet))
+    text = sheet.read_text()
+    assert text.count("· review · open") == 2
+    filled = text.replace("\n\n<!-- end -->", "\n目标 A\n按天计算\n<!-- end -->")
+    sheet.write_text(filled)
+    with pytest.raises(SystemExit):
+        cli("questions", "--export", str(sheet))
+    assert sheet.read_text() == filled
+    for _ in range(2):
+        cli("answer", "--import", str(sheet))
+    for name in ("first", "second"):
+        with database(queue / name) as db:
+            assert project(db)["state"] == "active"
+            assert pending(queue / name, db) == "model"
+            assert questions.history(db)[0]["response"] == "目标 A\n按天计算"
+            assert db.execute("SELECT count(*) FROM guidance").fetchone()[0] == 1

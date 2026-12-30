@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import TypedDict
 
+import questions
 from agents import SUMMARY
 from runner import Limits, publish
 
@@ -72,6 +73,7 @@ def transcript(db: sqlite3.Connection, root: Path, turn: int) -> str:
         {
             "goal": (root / "idea.md").read_text(),
             "guidance": guidance,
+            "human_questions": [dict(q) for q in questions.history(db)],
             "memory": current[0] if current else "",
             "turn": turn,
             "retests": requests(db),
@@ -147,6 +149,8 @@ def latest_summary(db: sqlite3.Connection) -> dict[str, str]:
 def phase(info: sqlite3.Row, row: sqlite3.Row | None) -> str:
     if info["error"]:
         return "异常暂停" if info["state"] == "paused" else "恢复中"
+    if info["state"] == "waiting":
+        return "等待回答"
     if info["state"] == "closed":
         return "评审通过"
     if info["state"] == "paused":
@@ -183,6 +187,10 @@ def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> d
         fields["研究问题"] = (root / "idea.md").read_text()
     if not fields.get("进展"):
         fields["进展"] = "尚未开展实验" if not row else "尚无模型摘要。详见 report.md"
+    if questions.unprocessed_answer(db):
+        fields["进展"] = "已收到回答。待研究员结合新指导更新计划"
+        fields.pop("需协助", None)
+        fields.pop("下一步", None)
     if row and row["status"] is not None:
         result = "运行成功。待分析" if row["status"] == 0 else f"退出码 {row['status']}。待排查"
         fields["进展"] = f"run-{turn} {result}"
@@ -212,7 +220,10 @@ def write_summary(db: sqlite3.Connection, root: Path) -> None:
         fields["需协助"] = brief(info["error"], 65) + "。排查后用 resume 恢复"
     if state == "评审通过":
         fields["下一步"] = "已结题"
-    title = f"# {state} · {turn}/{info['budget']} 轮"
+    counts, reason = questions.overview(db)
+    if reason:
+        fields["需协助"] = reason
+    title = f"# {state} · {turn}/{info['budget']} 轮 · {counts}"
     values = {k: " ".join(fields[k].split()) for k in SUMMARY if fields.get(k)}
     values.setdefault("需协助", "暂无")
     available = 499 - len(title) - sum(len(k) + 7 for k in values)

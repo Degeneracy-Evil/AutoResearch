@@ -1,4 +1,4 @@
-# AutoResearch v0.2.1
+# AutoResearch v0.2.2
 
 在一台 Linux 服务器上把研究方向交给 Codex。研究员可以查阅论文与文档、下载公开项目和数据、安装依赖、编辑多文件工程、调试和提交异步实验。每次决策开启新会话，通过项目目录、研究笔记和实验档案接续。独立评审可以要求补测、暂时搁置或接受结论。
 
@@ -21,7 +21,7 @@ uv run python src/main.py work --models 1 --jobs 2
 
 用 `submit ideas/*.md --turns 12` 批量提交，每个文件单独建项，各有 12 轮预算。项目名取不带扩展名的文件名，单文件可用 `--name`。提交前检查空文件、重名和已有项目。
 
-`status` 列出队列中所有项目的状态、已用轮次与总预算、进展和核心发现。指定名称可只看一个项目。
+`status` 列出队列中所有项目的状态、已用轮次与总预算、进展、核心发现、待答数量和首个阻塞原因。指定名称可只看一个项目。
 
 ```bash
 uv run python src/main.py status
@@ -40,9 +40,46 @@ cat .lab/projects/forecast/library/notebook.md
 
 也可直接运行 `uv run python src/main.py examples/co2.md --turns 12`，默认存到 `.lab/co2/`。指定 `--project 路径` 可独立运行。直接运行与常驻队列分别调度。使用原始问题和更高的总轮数即可续跑。
 
+## 回答研究问题
+
+可以只提交一句初步想法。研究员和独立评审员都能提出问题。研究员优先自行检索、阅读代码和做低成本实验，遇到研究意图、重大方向选择或必要输入不清时再询问。清晰任务可以直接开展。
+
+- **阻塞问题** 会让项目进入 `waiting`。提出问题的会话计一轮，等待期间不占模型槽、实验槽或额外轮次。答完全部阻塞问题后，运行中的 `work` 会自动接续。人工暂停、异常暂停、搁置和预算用尽仍需 `resume`。单独 `resume` 无法跳过阻塞问题。
+- **非阻塞问题** 附带建议和当前假设。项目可继续实验、送审和结题。已经自行解决的问题记为 `resolved` 并保留原因，结题时尚未回答的普通问题记为 `archived`。
+
+```bash
+uv run python src/main.py questions
+uv run python src/main.py questions forecast
+uv run python src/main.py answer Q0123456789abcdef '主要关注未来十二个月的真实预测误差。'
+uv run python src/main.py questions forecast --all
+```
+
+默认跨队列项目列出待答问题，阻塞优先。将示例 ID 替换成实际 ID。`--all` 包含历史回答和解决记录，时间使用 UTC。独立运行的项目在 `questions` 和 `answer` 后加 `--project .lab/co2`，回答后重新执行原运行命令。
+
+### Markdown 批量回答
+
+```bash
+uv run python src/main.py questions --export .lab/questions.md
+# 编辑文件后导入
+uv run python src/main.py answer --import .lab/questions.md
+```
+
+在每个问题的两行注释之间填写，可多行，留空跳过。下例保留了原始标记。
+
+```md
+<!-- answer Q0123456789abcdef -->
+主要关注 Coding Agent 开工前预测自己完成任务需要多久。
+以实际经过时间为准。
+<!-- end -->
+```
+
+导出只新建文件，已有草稿不会被覆盖。需要新答题单时换文件名。导入按项目分别提交，相同回答重复导入不会重复写入。不同回答或过期问题会报错，已提交项目保留。需要纠正已答内容时用 `guide`。SQLite 保存完整历史，答题单只是快照。
+
+回答与 `guide` 一样进入长期上下文。在途模型的旧决定失效并留档，下一轮由研究员重新判断。已派发的实验继续运行，证据保留。回答可能传给模型，请勿填写凭据。
+
 ## 提供研究方向
 
-参考 [CO₂ 预测案例](examples/co2.md)。写清问题、证据要求、可用数据、不能提前查看的输入和结题条件。方法和技术路线可交给研究员。若希望先评审方案再进行确认实验，请在任务里写明。研究员遵循留出约定，控制器没有对数据分区实施物理隔离。
+参考 [CO₂ 预测案例](examples/co2.md)。已有明确要求时可写清问题、证据要求、可用数据、不能提前查看的输入和结题条件。方法和技术路线可交给研究员。若希望先评审方案再进行确认实验，请在任务里写明。研究员遵循留出约定，控制器没有对数据分区实施物理隔离。
 
 | 资源 | 默认值 | 作用范围 |
 |---|---|---|

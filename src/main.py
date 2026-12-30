@@ -13,13 +13,15 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from time import sleep, time
+from typing import Any
 from uuid import uuid4
 
+import questions
 from agents import SUMMARY, decide
 from evidence import brief, highlights, phase, refresh, review_error, transcript, write_summary
 from runner import Limits, cleanup, execute, freeze, publish, remove_session
 
-Agent = Callable[[str, str, Path], dict[str, str]]
+Agent = Callable[[str, str, Path], dict[str, Any]]
 Runner = Callable[[Path], tuple[int, str]]
 ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 QUEUE = Path(".lab/projects")
@@ -33,6 +35,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
 
 
 def schema(db: sqlite3.Connection) -> None:
+    questions.setup(db)
     db.execute(
         "CREATE TABLE IF NOT EXISTS decisions (turn INTEGER PRIMARY KEY, refs TEXT, addresses TEXT, summary TEXT)"
     )
@@ -77,6 +80,7 @@ def prepare(root: Path, brief: str, limit: int, *, new: bool = False, limits: Li
         reset_recovery(db)
         db.execute("UPDATE project SET budget=?", (limit,))
         db.execute("UPDATE project SET state='active',error='' WHERE state!='closed'")
+        questions.sync_wait(db)
         write_summary(db, root)
     if new:
         (root / "submitted").touch()
@@ -131,6 +135,13 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
     reply = agent(role, transcript(db, root, turn), folder)
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
     action, note, command = reply["action"], reply["note"], reply["command"]
+    new = reply.get("questions", [])
+    if any(q["kind"] == "blocking" for q in new):
+        # Keep an independent demand for new evidence even when a reviewer needs input.
+        if action != "retest":
+            action, command = "wait", ""
+    elif action == "wait":
+        action = "revise" if role == "review" else "continue"
     job = None
     refs = ",".join(x.strip() for x in reply.get("references", "").split(","))
     addresses = ",".join(x.strip() for x in reply.get("addresses", "").split(","))
@@ -153,6 +164,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
             action, job = "superseded", None
             note = "New guidance received during session. Reconsider before acting. Original note: " + note
         else:
+            questions.record(db, turn, new, reply.get("resolutions", []), action)
             if role == "research" and (body := reply.get("memory", "").strip()):
                 db.execute("INSERT INTO notebook VALUES (?,?)", (turn, body))
             fields = {k: reply[k].strip() for k in SUMMARY if reply.get(k, "").strip()}
@@ -390,7 +402,7 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
         row = db.execute("SELECT id,role,action,status FROM turns ORDER BY id DESC LIMIT 1").fetchone()
         turn = row["id"] if row else 0
         if command == "pause":
-            db.execute("UPDATE project SET state='paused' WHERE state='active'")
+            db.execute("UPDATE project SET state='paused' WHERE state IN ('active','waiting')")
         elif command == "resume":
             if info["state"] == "closed":
                 raise ValueError("project is closed")
@@ -401,6 +413,7 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             reset_recovery(db)
             configure(root, args).save(root)
             db.execute("UPDATE project SET state='active',error=''")
+            questions.sync_wait(db)
         elif command == "guide":
             if info["state"] == "closed":
                 raise ValueError("project already accepted")
@@ -417,6 +430,8 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             info = project(db)
         fields = highlights(db, root, row)
         print(f"{root.name}  {info['state']} · {phase(info, row)}  {turn}/{info['budget']} 轮", info["job"] or "")
+        counts, reason = questions.overview(db)
+        print(" ", counts, brief(reason, 90))
         if info["error"]:
             print("  ", info["error"])
         print("  进展", brief(fields["进展"], 65))
@@ -449,6 +464,71 @@ def submit(args: argparse.Namespace) -> None:
     for root, idea in batch.items():
         prepare(root, idea, args.turns, new=True, limits=configure(root, args))
         print(root.name, "submitted", flush=True)
+
+
+def question_command(args: argparse.Namespace) -> None:
+    listing = args.command == "questions"
+    if args.project:
+        if listing and args.name:
+            raise ValueError("choose a queue name or --project path")
+        roots = [args.project]
+    elif listing and args.name:
+        roots = [project_path(args.name)]
+        if not (roots[0] / "submitted").exists():
+            raise ValueError("unknown queue project")
+    else:
+        roots = sorted(p.parent for p in QUEUE.glob("*/submitted"))
+    items: list[tuple[Path, sqlite3.Row]] = []
+    for root in roots:
+        try:
+            if not (root / "state.db").is_file():
+                raise ValueError(f"missing project database: {root}")
+            with database(root) as db:
+                items.extend((root, row) for row in questions.history(db, pending=listing and not args.all))
+        except ERRORS as exc:
+            if len(roots) == 1:
+                raise
+            print(root, exc, file=sys.stderr)
+    if listing:
+        items.sort(key=lambda pair: (pair[1]["kind"] != "blocking", pair[1]["asked"]))
+        if args.export:
+            if args.all:
+                raise ValueError("export only open questions")
+            if items:
+                questions.export_sheet(args.export, items)
+                print(args.export)
+        else:
+            for root, row in items:
+                print(questions.describe(root.name, row), end="\n\n")
+        if not items:
+            print("暂无问题")
+        return
+    if args.sheet and args.id is None:
+        answers = questions.read_sheet(args.sheet)
+    elif not args.sheet and args.id and args.text:
+        answers = {args.id: args.text}
+    else:
+        raise ValueError("provide ID and text or --import FILE")
+    grouped: dict[Path, dict[str, str]] = {}
+    missing = set(answers)
+    for root, row in items:
+        key = row["id"]
+        if key in answers:
+            if key not in missing:
+                raise ValueError(f"ambiguous question ID: {key}")
+            missing.remove(key)
+            grouped.setdefault(root, {})[key] = answers[key]
+    if missing:
+        raise ValueError(f"unknown question IDs: {sorted(missing)}")
+    if not grouped:
+        print("未填写回答")
+    for root, batch in grouped.items():
+        with database(root) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            count = questions.answer(db, batch)
+            if count:
+                write_summary(db, root)
+        print(root.name, "新增回答", count)
 
 
 def positive(value: str) -> int:
@@ -502,6 +582,16 @@ def main() -> None:
             sub.add_argument("note")
         if command == "cancel":
             sub.add_argument("job")
+    listing = commands.add_parser("questions", help="list human questions or create a fresh Markdown sheet")
+    listing.add_argument("name", nargs="?")
+    listing.add_argument("--all", action="store_true")
+    listing.add_argument("--export", type=Path)
+    answer = commands.add_parser("answer", help="answer one ID or import a Markdown sheet")
+    answer.add_argument("id", nargs="?")
+    answer.add_argument("text", nargs="?")
+    answer.add_argument("--import", dest="sheet", type=Path)
+    for sub in (listing, answer):
+        sub.add_argument("--project", type=Path, help="direct-run project directory")
     argv = sys.argv[1:]
     if argv and argv[0] not in {"-h", "--help"} and argv[0] not in commands.choices:
         argv.insert(0, "run")
@@ -509,6 +599,8 @@ def main() -> None:
     try:
         if not args.command:
             parser.print_help()
+        elif args.command in {"questions", "answer"}:
+            question_command(args)
         elif args.command == "run":
             root = args.project or Path(".lab") / args.idea.stem
             run(root, args.idea.read_text(), args.turns, limits=configure(root, args))
