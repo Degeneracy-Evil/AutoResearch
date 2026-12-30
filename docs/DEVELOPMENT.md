@@ -23,12 +23,13 @@ codex login status
 docker version
 docker build -t autoresearch:0.2 .
 name="co2-$(date +%Y%m%d-%H%M%S)"
-uv run python src/main.py submit examples/co2.md --name "$name" --turns 1 \
+uv run python src/main.py submit examples/co2.md --name "$name" --turns 2 \
   --cpus 2 --memory 3072 --disk 8192 --seconds 1200
 uv run python src/main.py work --drain
 uv run python src/main.py status "$name"
-uv run python src/main.py resume "$name" --turns 10
+uv run python src/main.py resume "$name" --turns 12
 uv run python src/main.py work --drain
+uv run python src/main.py usage "$name" --by turn
 cat ".lab/projects/$name/summary.md"
 cat ".lab/projects/$name/report.md"
 ```
@@ -49,13 +50,20 @@ CO₂ 案例应重点核对每次预测能看到的数据、开发和留出期�
 
 1. 同时提交长短两个项目，以 `work --models 1 --jobs 2` 启动。记录长实验容器 ID 和启动时间。长实验结束前，另一项目应能继续调用模型。
 2. 暂停长实验所属项目，强制终止验收控制器并重启。检查容器接管、旧轮次保留、预算连续和结算唯一性。暂停项目可收集在途结果。模型中断计一轮，不能覆盖新决策。
-3. 在研究和评审期间分别追加指导。旧决策应留档为 superseded。检查 park 可恢复、accept 只能在指导版本一致时结题。
+3. 在研究和评审期间分别追加指导。旧决策应留档为 superseded。检查 park 可恢复。评审 accept 后追加指导应使主管无法按旧判断 close。
 4. 分别验证状态查询失败后的自动重查、丢失容器的处理、定向取消、超时、磁盘与输出超限。检查排队后修改工作区不会改变冻结的实验内容。故障不得计入成功证据。
 5. 核对各项目运行记录和残留容器。停机后重新执行 `work --drain`，确认已结题和已耗尽预算的项目未再派发。
 
 6. 针对 retest 分别回放旧证据、无关联的新实验、失败补测和异议。核对研究员和评审共同引用成功补测后才可结题。纯改稿允许复用旧证据。
 7. 让一个作业持续查询失败直至异常暂停，验证另一项目取得执行槽。重启后人工恢复，核对原作业 ID 和已用轮数。
 8. 常驻时批量提交项目，暂停、指导、调整总轮数并恢复。核对 status、中文摘要与 report.md 中的轮次和测量值。
+
+## 决策、续接与计量
+
+- 可先用小任务验收主管定方向、一次实验、送审、独立评审和主管结题。另选一个有廉价反例的方向，检查探索结束后是否值得升级阶段。通过 consult 讨论昂贵提案，确认未授权前没有创建作业。
+- 实验后重启控制器。对照 calls 的 thread、resume、各轮 events.jsonl 和 session.txt。原线程应能使用新容器的 MCP，评审应是新的线程。让过期决定或续接失败后重新读取档案。
+- 按线程比较累计计数末值与各轮增量之和。用有原生子代理的记录核对父子分账。核对 Docker state.json、cgroup 快照和磁盘快照。再次运行 work --drain 不得重复入账。
+- 检查剩余预算不足时的行为，包括等待评审仅剩一轮、达到 Token 阈值及实验时间不足。核对 summary.md 在新一轮研究员分析时仍标明上一实验数据已归档。
 
 ## 人机协作验收
 

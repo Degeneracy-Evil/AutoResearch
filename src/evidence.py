@@ -234,7 +234,8 @@ def responsibility(db: sqlite3.Connection, info: sqlite3.Row, row: sqlite3.Row |
         owner = direction.route(db)[0]
     else:
         owner = "—"
-    return f"{stage} · {owner}"
+    names = {"exploration": "初步探索", "research": "深入研究", "publication": "论文准备"}
+    return f"{names[stage]} · {owner}"
 
 
 def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> dict[str, str]:
@@ -251,6 +252,9 @@ def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> d
     plan = direction.latest(db)
     if plan:
         fields["主管"] = plan["note"]
+        if row and row["action"] in {"proceed", "pivot"}:
+            fields["进展"] = "主管已确定本阶段目标"
+            fields.pop("下一步", None)
         candidate = db.execute(
             "SELECT candidate FROM directions WHERE candidate!='' ORDER BY turn DESC LIMIT 1"
         ).fetchone()
@@ -269,8 +273,10 @@ def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> d
         fields["进展"] = "新增指导已使上一轮决定失效。等待重新判断"
     if row and row["action"] == "calling" and turn == 1:
         fields["进展"] = "首次会话进行中"
-    if row and row["action"] == "accept" and fields.get("发现"):
-        refs = db.execute("SELECT refs FROM decisions WHERE turn=?", (turn,)).fetchone()
+    if row and row["action"] in {"accept", "close"} and fields.get("发现") and usage.available(db):
+        refs = db.execute(
+            "SELECT d.refs FROM decisions d JOIN turns t ON t.id=d.turn WHERE t.action='accept' ORDER BY t.id DESC LIMIT 1"
+        ).fetchone()
         if refs and refs[0] and not re.search(r"run-\d+", fields["发现"]):
             fields["发现"] = f"{refs[0]} · {fields['发现']}"
     return fields
@@ -300,6 +306,8 @@ def write_summary(db: sqlite3.Connection, root: Path) -> None:
     title = f"# {state} · {responsibility(db, info, row)} · {turn}/{info['budget']} 轮 · {counts}\n\n{usage.brief(db, limits)}"
     values = {k: " ".join(fields[k].split()) for k in (*SUMMARY, "主管", "候选方向") if fields.get(k)}
     values.setdefault("需协助", "暂无")
+    if "主管" in values:
+        values["主管"] = brief(values["主管"], 68)
     available = 499 - len(title) - sum(len(k) + 7 for k in values)
     # Share unused space with longer fields before truncating any one of them.
     for i, key in enumerate(sorted(values, key=lambda k: len(values[k]))):

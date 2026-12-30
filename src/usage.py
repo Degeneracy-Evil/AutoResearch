@@ -48,8 +48,14 @@ def counters(path: Path) -> tuple[str | None, dict[str, int], set[str]]:
         elif event["type"] == "turn.completed":
             totals = event.get("usage") or {}
         item = event.get("item", {})
-        if item.get("type") == "collab_tool_call" and item.get("tool") == "spawn_agent":
+        if item.get("type") == "collab_tool_call" and item.get("tool") in {
+            "spawn_agent",
+            "send_input",
+            "followup_task",
+        }:
             children.update(item.get("receiver_thread_ids", []))
+    if thread:
+        children.discard(thread)
     return thread, totals, children
 
 
@@ -86,8 +92,12 @@ def sample(folder: Path, kind: str) -> tuple[float | None, int | None]:
     path = folder / f"{kind}-cgroup.json"
     if not path.exists():
         return None, None
-    data = json.loads(path.read_text())
-    return data.get("cpu"), data.get("peak")
+    try:
+        data = json.loads(path.read_text())
+        return float(data["cpu"]), int(data["peak"])
+    except (ValueError, KeyError, TypeError):
+        # Never let malformed instrumentation hide a job's real exit code.
+        return None, None
 
 
 def finish(db: sqlite3.Connection, folder: Path, *, interrupted: bool = False) -> None:
@@ -198,6 +208,7 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
         "group calls threads children input cached uncached output reasoning hit model_s experiment_s CPU_h peak_MiB disk_MiB"
     )
     for key, rows in groups.items():
+        measured = any(r["streams"] for r in rows)
         inp, cached, out, reason = (sum(r[k] or 0 for r in rows) for k in ("inp", "cache", "outp", "reason"))
         cpus = [r[k] for r in rows for k in ("model_cpu", "job_cpu") if r[k] is not None]
         peaks = [r[k] for r in rows for k in ("model_peak", "job_peak") if r[k] is not None]
@@ -211,11 +222,7 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
             len(rows),
             len({r["thread"] for r in rows if r["thread"]}),
             sum(max(0, (r["streams"] or 0) - 1) for r in rows),
-            inp,
-            cached,
-            inp - cached,
-            out,
-            reason,
+            *((inp, cached, inp - cached, out, reason) if measured else ("—",) * 5),
             f"{cached / inp:.1%}" if inp else "—",
             seconds("model_seconds"),
             seconds("job_seconds"),

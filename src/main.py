@@ -154,7 +154,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
         print(root, exc, "Starting fresh next turn", file=sys.stderr, flush=True)
         return
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
-    action, note, command = reply["action"], reply["note"], reply["command"]
+    action, note, command = reply["action"], reply["note"], reply.get("command", "")
     new = reply.get("questions", [])
     if any(q["kind"] == "blocking" for q in new):
         # Keep an independent demand for new evidence even when a reviewer needs input.
@@ -218,7 +218,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
             if role == "research" and (body := reply.get("memory", "").strip()):
                 db.execute("INSERT INTO notebook VALUES (?,?)", (turn, body))
             fields = {k: reply[k].strip() for k in SUMMARY if reply.get(k, "").strip()}
-            summary = json.dumps(fields, ensure_ascii=False) if fields and not rejected else None
+            summary = json.dumps(fields, ensure_ascii=False) if fields and not rejected and role != "director" else None
             db.execute("INSERT INTO decisions VALUES (?,?,?,?)", (turn, refs, addresses, summary))
         db.execute("UPDATE turns SET action=?,note=?,code=? WHERE id=?", (action, note, command, turn))
         db.execute("UPDATE project SET job=?,cancel=0", (job,))
@@ -501,6 +501,14 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
         limits = Limits.load(root)
         if usage.available(db):
             print(" ", usage.brief(db, limits), usage.budget(db, limits))
+            if info["state"] != "closed":
+                used, elapsed = usage.spent(db)
+                remaining = [f"{max(0, info['budget'] - turn)} 轮"]
+                if limits.tokens:
+                    remaining.append(f"{max(0, limits.tokens - used)} T")
+                if limits.job_seconds:
+                    remaining.append(f"实验 {max(0, limits.job_seconds - elapsed):.1f}s")
+                print("  剩余", " · ".join(remaining))
         if info["error"]:
             print("  ", info["error"])
         print("  进展", brief(fields["进展"], 65))
