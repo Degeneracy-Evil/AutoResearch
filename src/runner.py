@@ -50,14 +50,16 @@ def execute(folder: Path) -> tuple[int, str]:
         "--log-driver=none",
     ]
     command = ["docker", "run", *options, "-i", image, "python", "-I", "-B", "-"]
-    with (folder / "experiment.py").open("rb") as script:
-        with subprocess.Popen(command, stdin=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-            try:
-                code, output = collect(process)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15, check=False)
+    with (
+        (folder / "experiment.py").open("rb") as script,
+        subprocess.Popen(command, stdin=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process,
+    ):
+        try:
+            code, output = collect(process)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15, check=False)
     if code == 125:
         raise RuntimeError(output[:1000])
     return code, output
