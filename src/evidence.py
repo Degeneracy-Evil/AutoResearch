@@ -38,6 +38,6 @@ def ready(rows: Sequence[sqlite3.Row], evidence: list[sqlite3.Row]) -> bool:
     for row in evidence:
         try:
             scripts.add(ast.dump(ast.parse(row["code"])))
-        except SyntaxError, ValueError, RecursionError:
+        except (SyntaxError, ValueError, RecursionError):
             return False
     return len(scripts) >= 2

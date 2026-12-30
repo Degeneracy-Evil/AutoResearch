@@ -2,7 +2,7 @@
 name = "autoreasearch"
 version = "0.1.0"
 description = "Autonomous CPU experiments with independent review"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
@@ -53,7 +53,7 @@ select = [
 "tests/**/*.py" = ["ANN201"]
 
 [tool.mypy]
-python_version = "3.14"
+python_version = "3.12"
 strict = true
 warn_unreachable = true
 show_error_codes = true

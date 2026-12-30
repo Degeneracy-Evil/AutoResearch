@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 RESEARCH = """You are the researcher. Advance the supplied idea empirically.
-Choose experiment to submit one complete Python 3.14 standard-library script.
+Choose experiment to submit one complete Python 3.12 standard-library script.
 The controller runs it in a fresh offline CPU container with 1 CPU, 512 MiB,
 a writable /tmp and 120 seconds. Print concise raw measurements and checks.
 Keep output under 24000 characters. Rerun incomplete measurements concisely.

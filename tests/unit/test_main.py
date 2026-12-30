@@ -55,3 +55,57 @@ def test_review_requires_visible_distinct_successes(tmp_path: Path) -> None:
     run(tmp_path, "test", 10, agent, lambda _: next(results))
     assert roles == ["research"] * 9 + ["review"]
     assert (tmp_path / "run-6/output.txt").read_text() == "x" * 30000
+
+
+def test_overlapping_projects(tmp_path: Path) -> None:
+    from threading import Event
+
+    from main import database, prepare, schedule
+
+    for name in ("a", "b"):
+        prepare(tmp_path / name, name, 1, new=True)
+    running = Event()
+    other_session = Event()
+
+    def agent(_role: str, _context: str, folder: Path) -> dict[str, str]:
+        if folder.parent.name == "b":
+            assert running.wait(5)
+            other_session.set()
+            return {"action": "park", "note": "blocked", "code": ""}
+        return {"action": "experiment", "note": "long experiment", "code": "print(1)"}
+
+    def runner(_folder: Path) -> tuple[int, str]:
+        running.set()
+        assert other_session.wait(5)
+        return 0, "done"
+
+    schedule(tmp_path, agent=agent, runner=runner)
+    schedule(tmp_path, agent=agent, runner=runner)
+    with database(tmp_path / "a") as db:
+        assert db.execute("SELECT COUNT(*),output FROM turns").fetchone()[:] == (1, "done")
+    with database(tmp_path / "b") as db:
+        assert db.execute("SELECT state FROM project").fetchone()[0] == "closed"
+
+
+def test_recover_unsettled_job(tmp_path: Path) -> None:
+    import pytest
+
+    from main import database
+
+    attempts = []
+
+    def agent(_role: str, _context: str, _folder: Path) -> dict[str, str]:
+        return {"action": "experiment", "note": "run", "code": "print(1)"}
+
+    def runner(folder: Path) -> tuple[int, str]:
+        attempts.append((folder / "job.txt").read_text())
+        if len(attempts) == 1:
+            raise RuntimeError("Docker unavailable")
+        return 0, "collected"
+
+    with pytest.raises(RuntimeError, match="Docker unavailable"):
+        run(tmp_path, "test", 1, agent, runner)
+    run(tmp_path, "test", 1, agent, runner)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    with database(tmp_path) as db:
+        assert db.execute("SELECT COUNT(*),status FROM turns").fetchone()[:] == (1, 0)

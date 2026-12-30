@@ -10,7 +10,7 @@
 
 ```bash
 uv sync --locked --dev
-docker pull python:3.14-slim
+docker pull python:3.12-slim
 uv run --locked python src/main.py examples/topk.md --turns 10
 cat .lab/topk/report.md
 ```

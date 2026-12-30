@@ -17,7 +17,7 @@ docker version
 uv sync --locked --dev
 uv run --locked python scripts/check.py
 uv run --locked python src/main.py
-docker pull python:3.14-slim
+docker pull python:3.12-slim
 trial=".lab/topk-$(date +%Y%m%d-%H%M%S)"
 uv run --locked python src/main.py examples/topk.md --project "$trial" --turns 2
 uv run --locked python src/main.py examples/topk.md --project "$trial" --turns 10
