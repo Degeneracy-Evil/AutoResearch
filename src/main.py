@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from agents import decide
+from evidence import ready, transcript
 from runner import execute
 
 Agent = Callable[[str, str, Path], dict[str, str]]
@@ -18,15 +19,6 @@ Runner = Callable[[Path], tuple[int, str]]
 
 def history(db: sqlite3.Connection) -> list[sqlite3.Row]:
     return db.execute("SELECT * FROM turns ORDER BY id").fetchall()
-
-
-def context(brief: str, rows: list[sqlite3.Row]) -> str:
-    records = []
-    for row in rows:
-        record = dict(row)
-        record["output"] = (row["output"] or "")[-4000:]
-        records.append(record)
-    return json.dumps({"idea": brief, "history": records}, ensure_ascii=False)
 
 
 def advance(db: sqlite3.Connection, root: Path, agent: Agent, runner: Runner) -> None:
@@ -39,7 +31,8 @@ def advance(db: sqlite3.Connection, root: Path, agent: Agent, runner: Runner) ->
         turn = cursor.lastrowid
     folder = root / f"run-{turn}"
     folder.mkdir()
-    reply = agent(role, context(brief, rows), folder)
+    prompt, _ = transcript(brief, rows)
+    reply = agent(role, prompt, folder)
     (folder / "action.json").write_text(json.dumps(reply, ensure_ascii=False, indent=2))
     action, note, code = reply["action"], reply["note"], reply["code"]
     status, output = None, None
@@ -48,9 +41,12 @@ def advance(db: sqlite3.Connection, root: Path, agent: Agent, runner: Runner) ->
         status, output = runner(folder)
         (folder / "output.txt").write_text(output)
     elif action == "review":
-        successful = {r["code"].strip() for r in rows if r["status"] == 0}
-        if len(successful) < 2 or not rows or rows[-1]["status"] != 0:
-            action, note = "retry", "Run a successful follow-up before review. Two distinct scripts required."
+        _, evidence = transcript(brief, history(db))
+        if not ready(rows, evidence):
+            action, note = (
+                "retry",
+                "Run a successful follow-up. Need two distinct scripts with complete, concise output.",
+            )
     with db:
         db.execute(
             "UPDATE turns SET action=?, note=?, code=?, status=?, output=? WHERE id=?",
