@@ -20,6 +20,9 @@ class Limits:
     disk: int = 16384
     seconds: int = 3600
     session: int = 1800
+    tokens: int = 0
+    job_seconds: int = 0
+    consult_seconds: int = 180
     image: str = "autoresearch:0.2"
 
     @classmethod
@@ -37,10 +40,12 @@ def publish(path: Path, data: str | bytes) -> None:
     temp.replace(path)
 
 
-def docker(*args: str, data: bytes | None = None) -> bytes:
+def docker(*args: str, data: bytes | None = None, metrics: Path | None = None) -> bytes:
     proc = subprocess.run(["docker", *args], input=data, capture_output=True, timeout=30, check=False)
     if proc.returncode:
         raise RuntimeError(f"docker {args[0]}: {proc.stderr.decode(errors='replace')[:1000]}")
+    if metrics and proc.stderr.startswith(b"LAB_USAGE "):
+        publish(metrics, proc.stderr.removeprefix(b"LAB_USAGE "))
     return proc.stdout
 
 
@@ -119,18 +124,19 @@ def workspace(folder: Path, review: bool) -> Iterator[str]:
             str(limits.session + 60),
         )
         yield name
+        docker("exec", name, "python", "-I", "-S", "-c", CGROUP, metrics=folder / "model-cgroup.json")
     finally:
         remove_session(folder)
 
 
-def freeze(folder: Path, command: str) -> None:
+def freeze(folder: Path, command: str, limits: Limits | None = None) -> None:
     root = folder.parent
     archive = root / "library" / folder.name
     archive.mkdir()
     publish(archive / "command.sh", command)
     if (folder / "image.txt").exists():
         publish(archive / "image.txt", (folder / "image.txt").read_bytes())
-    Limits.load(root).save(archive)
+    (limits or Limits.load(root)).save(archive)
     # Copy only project sources. Reusable environments and datasets live in /env.
     subprocess.run(["cp", "-a", "--reflink=auto", root / "work", archive / "source"], check=True)
     (archive / "results").mkdir()
@@ -138,7 +144,18 @@ def freeze(folder: Path, command: str) -> None:
 
 # The watchdog and byte cap survive controller death. Detailed results go to /results.
 MAX_OUTPUT = 2 * 1024 * 1024
-SUPERVISOR = """
+CGROUP = """
+import json, sys
+from pathlib import Path
+try:
+    base=Path('/sys/fs/cgroup')
+    cpu=dict(line.split() for line in (base/'cpu.stat').read_text().splitlines())
+    print("LAB_USAGE " + json.dumps(dict(cpu=int(cpu['usage_usec'])/1e6,peak=int((base/'memory.peak').read_text()))),file=sys.stderr)
+except (OSError, KeyError, ValueError):
+    pass
+"""
+SUPERVISOR = (
+    """
 import base64, os, subprocess, sys
 command = base64.b64decode(os.environ.pop("LAB_COMMAND")).decode()
 child = subprocess.Popen(["bash", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -153,8 +170,10 @@ if left == 0:
     child.kill()
     sys.exit(124)
 status = child.wait()
-sys.exit(status if status >= 0 else 128 - status)
 """
+    + CGROUP
+    + "\nsys.exit(status if status >= 0 else 128 - status)"
+)
 
 
 def create(folder: Path, name: str) -> str:
@@ -235,7 +254,7 @@ def execute(folder: Path, cancelled: Callable[[], bool] = lambda: False) -> tupl
         sleep(1)
 
     publish(folder / "state.json", json.dumps(state, indent=2))
-    raw = docker("logs", container)
+    raw = docker("logs", container, metrics=folder / "job-cgroup.json")
     publish(folder / "output.bin", raw)
     output = raw[:MAX_OUTPUT].decode(errors="replace")
     if cancelled():

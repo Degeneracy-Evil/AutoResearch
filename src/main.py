@@ -17,6 +17,7 @@ from typing import Any
 from uuid import uuid4
 
 import questions
+import usage
 from agents import SUMMARY, decide
 from evidence import brief, highlights, phase, refresh, review_error, transcript, write_summary
 from runner import Limits, cleanup, execute, freeze, publish, remove_session
@@ -36,6 +37,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
 
 def schema(db: sqlite3.Connection) -> None:
     questions.setup(db)
+    usage.setup(db)
     db.execute(
         "CREATE TABLE IF NOT EXISTS decisions (turn INTEGER PRIMARY KEY, refs TEXT, addresses TEXT, summary TEXT)"
     )
@@ -106,6 +108,8 @@ def recover(db: sqlite3.Connection, root: Path) -> None:
         remove_session(root / f"run-{row['id']}")
     with db:
         schema(db)
+        if row and row["action"] == "calling":
+            usage.finish(db, root / f"run-{row['id']}", interrupted=True)
         db.execute("CREATE TABLE IF NOT EXISTS notebook (turn INTEGER PRIMARY KEY,body TEXT)")
         db.execute("UPDATE turns SET action='interrupted', note='Session interrupted' WHERE action='calling'")
         db.execute("CREATE TABLE IF NOT EXISTS failures (turn INTEGER, recorded TEXT, message TEXT)")
@@ -121,6 +125,8 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
         last = latest(db)
         if info["state"] != "active" or (last and last["id"] >= info["budget"]):
             return
+        if usage.budget(db, Limits.load(root)):
+            return
         previous = db.execute(
             "SELECT id,action FROM turns WHERE action!='interrupted' ORDER BY id DESC LIMIT 1"
         ).fetchone()
@@ -128,6 +134,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
         reviewing = previous and previous["action"] in {"review", "challenge"} and (guided or 0) < previous["id"]
         role = "review" if reviewing else "research"
         turn = db.execute("INSERT INTO turns(role,action,note) VALUES(?,'calling','')", (role,)).lastrowid
+        db.execute("INSERT INTO calls(turn,stage,started) VALUES(?,?,?)", (turn, "exploration", time()))
         write_summary(db, root)
     folder = root / f"run-{turn}"
     folder.mkdir()
@@ -155,11 +162,16 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent) -> None:
             action, note, command = "retry", "Use a short Bash entry point in /work.", ""
         else:
             job = f"lab-{uuid4().hex}"
-            freeze(folder, command)
+            limits = Limits.load(root)
+            if limits.job_seconds:
+                remaining = int(limits.job_seconds - usage.spent(db)[1])
+                limits = replace(limits, seconds=min(limits.seconds, remaining))
+            freeze(folder, command, limits)
             publish(folder / "job.txt", job)
             action = "queued"
     with db:
         db.execute("BEGIN IMMEDIATE")
+        usage.finish(db, folder)
         if db.execute("SELECT count(*) FROM guidance").fetchone()[0] != revision:
             action, job = "superseded", None
             note = "New guidance received during session. Reconsider before acting. Original note: " + note
@@ -209,6 +221,7 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
         publish(archive / "exit.txt", str(status))
         if (folder / "state.json").exists():
             publish(archive / "state.json", (folder / "state.json").read_bytes())
+        usage.job(db, folder, turn)
         db.execute("UPDATE turns SET action='experiment',status=?,output=? WHERE id=?", (status, output, turn))
         db.execute("UPDATE project SET job=NULL, cancel=0, cleanup=?,error=''", (turn,))
     print(root.name, turn, "exit", status, flush=True)
@@ -230,6 +243,8 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None) -> None:
             with db:
                 db.execute("INSERT INTO failures SELECT max(id),datetime('now'),? FROM turns", (message,))
                 row = latest(db)
+                if row and row["action"] == "calling":
+                    usage.finish(db, root / f"run-{row['id']}")
                 retrying = row and row["action"] == "running" and (root / f"run-{row['id']}/container.txt").exists()
                 if retrying:
                     db.execute("UPDATE project SET error=?", (message,))
@@ -286,7 +301,7 @@ def pending(root: Path, db: sqlite3.Connection) -> str | None:
         return "job"
     if row and row["id"] >= info["budget"]:
         return None
-    return "model"
+    return None if usage.budget(db, Limits.load(root)) else "model"
 
 
 def schedule(
@@ -432,6 +447,9 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
         print(f"{root.name}  {info['state']} · {phase(info, row)}  {turn}/{info['budget']} 轮", info["job"] or "")
         counts, reason = questions.overview(db)
         print(" ", counts, brief(reason, 90))
+        limits = Limits.load(root)
+        if usage.available(db):
+            print(" ", usage.brief(db, limits), usage.budget(db, limits))
         if info["error"]:
             print("  ", info["error"])
         print("  进展", brief(fields["进展"], 65))
@@ -539,6 +557,9 @@ def positive(value: str) -> int:
 
 
 def resource_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--tokens", type=int, help="total uncached input plus output (0 unlimited)")
+    parser.add_argument("--job-seconds", type=int, help="aggregate experiment time (0 unlimited)")
+    parser.add_argument("--consult-seconds", type=positive, help="estimated job time requiring director")
     parser.add_argument("--cpus", type=float)
     parser.add_argument("--memory", type=positive, help="MiB per container")
     parser.add_argument("--disk", type=positive, help="project MiB")
@@ -553,6 +574,8 @@ def configure(root: Path, args: argparse.Namespace) -> Limits:
     limits = replace(current, **changes)
     if not 0 < limits.cpus < float("inf"):
         raise ValueError("cpus must be positive and finite")
+    if limits.tokens < 0 or limits.job_seconds < 0:
+        raise ValueError("budgets must be nonnegative")
     return limits
 
 
@@ -592,6 +615,10 @@ def main() -> None:
     answer.add_argument("--import", dest="sheet", type=Path)
     for sub in (listing, answer):
         sub.add_argument("--project", type=Path, help="direct-run project directory")
+    stats = commands.add_parser("usage", help="show measured usage by turn, stage or role")
+    stats.add_argument("name", nargs="?")
+    stats.add_argument("--project", type=Path)
+    stats.add_argument("--by", choices=["turn", "stage", "role"], default="role")
     argv = sys.argv[1:]
     if argv and argv[0] not in {"-h", "--help"} and argv[0] not in commands.choices:
         argv.insert(0, "run")
@@ -599,6 +626,12 @@ def main() -> None:
     try:
         if not args.command:
             parser.print_help()
+        elif args.command == "usage":
+            root = args.project or project_path(args.name)
+            if not (root / "state.db").is_file():
+                raise ValueError("unknown project")
+            with database(root) as db:
+                usage.report(db, root, args.by)
         elif args.command in {"questions", "answer"}:
             question_command(args)
         elif args.command == "run":
