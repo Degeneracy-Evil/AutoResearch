@@ -224,8 +224,9 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
         groups.setdefault(str(row[by]), []).append(row)
     all_rows = [r for rows in groups.values() for r in rows]
     groups["total"] = sorted(all_rows, key=lambda r: r["turn"])
+    launched = {r["turn"] for r in all_rows if (root / f"run-{r['turn']}" / "events.jsonl").exists()}
     print(
-        "group calls threads children input cached uncached output reasoning hit model_s experiment_s CPU_h peak_MiB disk_MiB"
+        "group attempts calls threads children input cached uncached output reasoning hit model_s experiment_s CPU_h peak_MiB disk_MiB"
     )
     for key, rows in groups.items():
         measured = any(r["streams"] for r in rows)
@@ -240,6 +241,7 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
         print(
             key,
             len(rows),
+            sum(r["turn"] in launched for r in rows),
             len({r["thread"] for r in rows if r["thread"]}),
             sum(max(0, (r["streams"] or 0) - 1) for r in rows),
             *((inp, cached, inp - cached, out, reason) if measured else ("—",) * 5),
@@ -259,8 +261,7 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
             )
             else "",
         )
-    launches = sum((root / f"run-{row['turn']}" / "events.jsonl").exists() for row in all_rows)
-    print(f"有效研究 {effective(db)} 轮 · 调度 {len(all_rows)} 次 · Codex 调用记录 {launches} 条")
+    print(f"有效研究 {effective(db)} 轮 · 调度 {len(all_rows)} 次 · Codex 调用记录 {len(launched)} 条")
     if by == "turn":
         for row in db.execute("SELECT id,action,note FROM turns WHERE action IN ('interrupted','resume_failed')"):
             print(f"run-{row[0]} {row[1]} · {row[2]}")

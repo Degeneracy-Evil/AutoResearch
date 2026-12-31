@@ -49,6 +49,19 @@ def route(db: sqlite3.Connection, managed: bool = True) -> tuple[str, str]:
     return "research", "investigate"
 
 
+def approved(db: sqlite3.Connection, plan: sqlite3.Row | None) -> int:
+    """Failed attempts do not consume a one-job approval. Human input revokes it."""
+    if not plan or not plan["approved"]:
+        return 0
+    changed = db.execute(
+        """SELECT 1 FROM guidance WHERE after_turn>=?
+        UNION ALL SELECT 1 FROM turns WHERE id>? AND action NOT IN ('calling','interrupted','resume_failed')
+        LIMIT 1""",
+        (plan["turn"], plan["turn"]),
+    ).fetchone()
+    return 0 if changed else int(plan["approved"])
+
+
 def reserve(db: sqlite3.Connection) -> str:
     """A final review needs one additional director call. Do not strand an accepted result."""
     if not latest(db):

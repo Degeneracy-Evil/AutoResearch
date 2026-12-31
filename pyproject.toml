@@ -1,6 +1,6 @@
 [project]
 name = "autoresearch"
-version = "0.3.0"
+version = "0.4.0"
 description = "Autonomous CPU experiments with independent review"
 requires-python = ">=3.12"
 dependencies = []
@@ -12,8 +12,16 @@ dev = [
     "ruff>=0.12.7",
 ]
 
-[tool.uv]
-package = false
+[project.scripts]
+lab = "main:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["agents", "controller", "direction", "evidence", "main", "questions", "runner", "shell", "usage"]
 
 [tool.ruff]
 line-length = 120

@@ -32,7 +32,7 @@ If worthwhile work needs more budget ask for it instead. Never broaden reviewed 
 On close write final_report as standalone Chinese Markdown: motivation and scope, prior work with
 sources, hypotheses, methods and environment, results with run-N citations, interpretation vs
 speculation, contribution, negative results, limitations, open directions and your final rationale.
-Explicitly cite every accepted reference (each run-N separately). Leave final_report empty otherwise."""
+Explicitly cite each accepted_references ID (run-N or lit-N) separately. Leave final_report empty otherwise."""
 RESEARCH = """You are the responsible research scientist. Work autonomously on the goal.
 For academic goals investigate foundational and recent primary work, implementations, benchmarks,
 results and limitations. Compare the nearest alternatives and identify what remains unsolved.
@@ -87,7 +87,7 @@ Do not invent unnecessary extensions.
 For an intermediate methods review, return retest if validation remains. Accept a credible scoped milestone even if the core question remains open. Describe the gap.
 Park a stalled line with restart conditions. Leave memory and command empty."""
 COMMON = """
-Use English internally for notes, code and communication. Use Chinese for user questions,
+Write note, memory, literature, open_questions, intent and code in English, including on multilingual projects. Use Chinese for user questions,
 summaries and final reports unless the user requests another language. Follow the current stage.
 Budgets are available capacity. Balance waste against the cost of missing a valuable discovery.
 A material change of user goal requires a blocking question before proceeding.
@@ -195,6 +195,12 @@ class ResumeError(RuntimeError):
 def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
     data = json.loads(context)
     resume = data.pop("resume", None)
+    work = folder.parent / ".sessions" / role
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    origin = work / "origin"
+    if resume and origin.exists() and origin.read_text() != str(work.resolve()):
+        raise ResumeError("Project directory changed. Rebuild context from the local archive.")
+    publish(origin, str(work.resolve()))
     review = role == "review"
     director = role == "director"
     if director:
@@ -232,8 +238,6 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
         + "\n"
         + json.dumps(data, ensure_ascii=False)
     )
-    work = folder.parent / ".sessions" / role
-    work.mkdir(parents=True, exist_ok=True, mode=0o700)
     (work / "reply.json").unlink(missing_ok=True)
     with workspace(folder, role != "research") as name:
         (work / "schema.json").write_text(json.dumps(schema))
@@ -319,9 +323,7 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
         raise ValueError("missing intent or decision headline")
     if result["action"] == "close":
         report = result["final_report"]
-        accepted = next(r for r in reversed(data["recent"]) if r["action"] == "accept")
-        if not report.strip() or any(
-            ref not in re.findall(r"(?:run|lit)-[0-9]+(?![0-9])", report) for ref in (accepted["refs"] or "").split(",")
-        ):
+        accepted = data["accepted_references"]
+        if not report.strip() or any(ref not in re.findall(r"(?:run|lit)-[0-9]+(?![0-9])", report) for ref in accepted):
             raise ValueError("final report must cite accepted references")
     return result

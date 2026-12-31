@@ -3,10 +3,12 @@
 import argparse
 import fcntl
 import json
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
@@ -16,6 +18,7 @@ from time import sleep, time
 from typing import Any
 from uuid import uuid4
 
+import controller
 import direction
 import questions
 import usage
@@ -143,7 +146,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
             return
         if usage.budget(db, Limits.load(root)) or direction.reserve(db):
             return
-        revision, guided = db.execute("SELECT count(*),max(after_turn) FROM guidance").fetchone()
+        revision = db.execute("SELECT count(*) FROM guidance").fetchone()[0]
         role, reason = direction.route(db, director is not None)
         plan = direction.latest(db)
         if plan and not director:
@@ -157,6 +160,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
     folder.mkdir()
     assert turn is not None
     context = transcript(db, root, turn, resume=resume, since=since, reason=reason)
+    controller.event(root.name, f"run-{turn}", role, f"stage={stage}", reason, "续接" if resume else "新会话")
     actor = director if role == "director" and director else agent
     reply = actor(role, context, folder)
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
@@ -187,7 +191,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
             raise ValueError("only researcher may submit experiments")
         limits = Limits.load(root)
         estimate = reply.get("estimate_seconds", 0)
-        approved = plan["approved"] if plan and plan["turn"] == turn - 1 and (guided or 0) < plan["turn"] else 0
+        approved = direction.approved(db, plan)
         if limits.job_seconds and limits.job_seconds - usage.spent(db)[1] < 1:
             action, command = "park", ""
             note = "实验时间预算已用尽。用 resume --job-seconds 调整总秒数。" + note
@@ -245,7 +249,14 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
             db.execute("UPDATE project SET state='closed'")
         elif action == "park":
             db.execute("UPDATE project SET state='paused'")
-    print(root.name, turn, role, action, note, flush=True)
+    detail = reply.get("headline") or reply.get("进展") or note
+    if action == "superseded":
+        detail = "新增指导已使决定失效"
+    elif action in {"queued", "continue", "assess", "consult"} and reply.get("下一步"):
+        detail += " " + reply["下一步"]
+    if action != "superseded" and reply.get("需协助"):
+        detail += " " + reply["需协助"]
+    controller.event(root.name, f"run-{turn}", role, action, questions.overview(db)[0], brief(detail, 320))
 
 
 def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> None:
@@ -263,6 +274,7 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
     archive = root / "library" / folder.name
     if (folder / "job.txt").read_text() != info["job"] or (archive / "command.sh").read_text() != row["code"]:
         raise RuntimeError("Job files changed after submission")
+    controller.event(root.name, f"run-{turn}", "Docker", info["job"], "执行或接管")
     if runner is None:
         status, output = execute(folder, lambda: bool(project(db)["cancel"]))
     else:
@@ -281,7 +293,7 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
         usage.job(db, folder, turn)
         db.execute("UPDATE turns SET action='experiment',status=?,output=? WHERE id=?", (status, output, turn))
         db.execute("UPDATE project SET job=NULL, cancel=0, cleanup=?,error=''", (turn,))
-    print(root.name, turn, "exit", status, flush=True)
+    controller.event(root.name, f"run-{turn}", "Docker exit", status)
 
 
 def model_fault(db: sqlite3.Connection, root: Path, turn: int, exc: Exception) -> str:
@@ -334,7 +346,7 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None, director: A
                 else:
                     db.execute("UPDATE project SET state='paused', error=?", (message,))
                 db.execute("INSERT INTO failures SELECT max(id),datetime('now'),? FROM turns", (message,))
-            print(root, message, file=sys.stderr, flush=True)
+            controller.event(root.name, task, message)
         if task != "cleanup":
             refresh(db, root)
 
@@ -360,7 +372,7 @@ def reconcile(root: Path, db: sqlite3.Connection, turn: int, error: str) -> str 
                 db.execute("INSERT INTO failures VALUES(?,datetime('now'),?)", (turn, message))
                 db.execute("INSERT OR REPLACE INTO recovery VALUES(?,0,1)", (turn,))
                 write_summary(db, root)
-                print(root, message, file=sys.stderr, flush=True)
+                controller.event(root.name, "Docker", message)
         return None
     return "reserved" if last is not None and now - last < 15 else "recover"
 
@@ -419,13 +431,15 @@ def schedule(
                 stack.callback(signal.signal, sig, signal.signal(sig, stop))
         owner = stack.enter_context((directory / ("lock" if single else "worker.lock")).open("a"))
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if directory == QUEUE and not single:
+            stack.enter_context(controller.recording(models, jobs))
         pool = stack.enter_context(ThreadPoolExecutor(models + jobs))
         active: dict[Path, tuple[str, Future[None]]] = {}
         # Dispatch moves a project to the end. Closed projects need no open handles.
         projects: dict[Path, bool] = {}
         retired: set[Path] = set()
         errors: dict[Path, str] = {}
-        while not stopping:
+        while True:
             slots = {"model": models, "job": jobs}
             tasks: dict[Path, str] = {}
             reconciling = False
@@ -476,16 +490,20 @@ def schedule(
                     retired.add(root)
                     del projects[root]
                     errors[root] = str(exc)
-                    print(root, exc, file=sys.stderr, flush=True)
+                    controller.event(root.name, "异常", exc)
             # Account for all live containers before dispatching fresh work.
             for root, task in sorted(tasks.items(), key=lambda item: item[1] != "recover"):
                 kind = "model" if task == "model" else "job"
+                if stopping:
+                    break
                 if slots[kind] > 0 or task == "recover":
                     slots[kind] -= 1
                     if task == "recover":
                         task = "job"
                     active[root] = kind, pool.submit(step, root, task, agent, runner, director)
                     projects[root] = projects.pop(root)
+            if stopping:
+                break
             if not active and not watch and not reconciling:
                 if errors:
                     raise RuntimeError("\n".join(f"{root}: {error}" for root, error in errors.items()))
@@ -512,9 +530,86 @@ def run(
     schedule(root, single=True, agent=agent, runner=runner, director=director)
 
 
+def fit(text: str, width: int) -> str:
+    text = " ".join(text.split())
+    for i, ch in enumerate(text):
+        width -= 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if width < 1:
+            return text[:i] + "…"
+    return text
+
+
+def overview(show_all: bool) -> None:
+    print(controller.worker_info())
+    groups = ("进行中", "等待回答", "异常", "排队", "暂停或搁置", "已完成")
+    rows: list[tuple[int, float, str, str, str]] = []
+    running = jobs = 0
+    width = shutil.get_terminal_size().columns
+    for marker in QUEUE.glob("*/submitted"):
+        root = marker.parent
+        try:
+            if not (root / "state.db").is_file():
+                raise ValueError("缺少项目数据库")
+            with database(root) as db, db:
+                db.execute("BEGIN")
+                info = project(db)
+                row = db.execute("SELECT id,action,role,status FROM turns ORDER BY id DESC LIMIT 1").fetchone()
+                action = row["action"] if row else ""
+                state = phase(db, info, row)
+                counts, reason = questions.overview(db)
+                fields = highlights(db, root, row)
+                exhausted = usage.budget(db, Limits.load(root)) or direction.reserve(db)
+                if info["error"]:
+                    group = 2
+                elif action in {"calling", "running"}:
+                    group = 0
+                    running += action == "calling"
+                    jobs += action == "running"
+                    if info["state"] == "paused":
+                        state = "暂停收尾"
+                elif info["state"] == "waiting":
+                    group = 1
+                elif info["state"] == "closed":
+                    group = 5
+                elif info["state"] == "paused" or (action != "queued" and (exhausted or state == "预算用尽")):
+                    group = 4
+                    state = exhausted or state
+                else:
+                    group = 3
+                    if state == "研究中":
+                        state = "待调度"
+                label = f"{root.name}  {state} · {responsibility(db, info, row)} · {usage.effective(db)}/{info['budget']} 轮"
+                if counts != "待答 0 · 阻塞 0":
+                    label += " · " + counts
+                help_needed = fields.get("需协助", "") if group != 5 else ""
+                detail = (
+                    info["error"] or reason or help_needed or fields.get("发现") or fields.get("主管") or fields["进展"]
+                )
+                if state == "等待重试" and row:
+                    detail = db.execute("SELECT note FROM turns WHERE id=?", (row["id"],)).fetchone()[0]
+                rows.append((group, -(root / "state.db").stat().st_mtime, root.name, label, detail))
+        except ERRORS as exc:
+            rows.append((2, 0, root.name, root.name, str(exc)))
+    print(f"项目 {len(rows)} · 模型 {running} · 实验 {jobs}")
+    previous = -1
+    closed = 0
+    for group, _, _, label, detail in sorted(rows):
+        if group == 5:
+            closed += 1
+            if not show_all and closed > 3:
+                continue
+        if group != previous:
+            print(f"\n{groups[group]}")
+            previous = group
+        print("  " + label)
+        print("    " + fit(detail, width - 4))
+    if closed > 3 and not show_all:
+        print(f"另有 {closed - 3} 个已完成项目。用 lab status --all 查看")
+
+
 def control(root: Path, command: str, args: argparse.Namespace) -> None:
     if not (root / "submitted").is_file():
-        raise ValueError(f"unknown project: {root}")
+        raise ValueError(f"找不到项目: {root}")
     with database(root) as db, db:
         db.execute("BEGIN" if command == "status" else "BEGIN IMMEDIATE")
         if command != "status":
@@ -526,10 +621,10 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             db.execute("UPDATE project SET state='paused' WHERE state IN ('active','waiting')")
         elif command == "resume":
             if info["state"] == "closed":
-                raise ValueError("project is closed")
+                raise ValueError("项目已结题")
             if args.turns:
                 if args.turns < usage.effective(db):
-                    raise ValueError(f"already used {usage.effective(db)} turns")
+                    raise ValueError(f"已经使用 {usage.effective(db)} 轮")
                 db.execute("UPDATE project SET budget=?", (args.turns,))
             reset_recovery(db)
             configure(root, args).save(root)
@@ -537,13 +632,13 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             questions.sync_wait(db)
         elif command == "guide":
             if info["state"] == "closed":
-                raise ValueError("project already accepted")
+                raise ValueError("项目已结题")
             if not args.note.strip() or len(args.note) > 2000:
-                raise ValueError("provide 1-2000 characters")
+                raise ValueError("指导需为 1 至 2000 字符")
             db.execute("INSERT INTO guidance(after_turn,note) VALUES(?,?)", (turn, args.note))
         elif command == "cancel":
             if info["job"] != args.job:
-                raise ValueError("job no longer current")
+                raise ValueError("实验编号与当前作业不符")
             reset_recovery(db)
             db.execute("UPDATE project SET cancel=1,error=''")
         if command != "status":
@@ -557,7 +652,9 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
         )
         print(" ", responsibility(db, info, row), direction.reserve(db))
         counts, reason = questions.overview(db)
-        print(" ", counts, brief(reason, 90))
+        print(" ", counts, reason)
+        attempts = db.execute("SELECT count(*) FROM turns").fetchone()[0]
+        print(f"  调度 {attempts} 次", f"· run-{turn} {row['action']}" if row else "")
         limits = Limits.load(root)
         if usage.available(db):
             print(" ", usage.brief(db, limits), usage.budget(db, limits))
@@ -571,16 +668,18 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
                 print("  剩余", " · ".join(remaining))
         if info["error"]:
             print("  ", info["error"])
-        print("  进展", brief(fields["进展"], 65))
+        print("  进展", fields["进展"])
         finding = fields.get("发现") or fields.get("结论与可信度")
         if not finding and row and row["action"] == "accept":
             finding = db.execute("SELECT note FROM turns WHERE id=?", (turn,)).fetchone()[0]
-        print("  发现", brief(finding or "暂无", 105))
+        print("  发现", finding or "暂无")
         for key in ("主管", "候选方向"):
             if key in fields:
-                print("  " + key, brief(fields[key], 110))
-        if fields.get("需协助") and info["state"] == "paused":
-            print("  需协助", brief(fields["需协助"], 80))
+                print("  " + key, fields[key])
+        if fields.get("下一步") and info["state"] != "closed":
+            print("  下一步", fields["下一步"])
+        if fields.get("需协助"):
+            print("  需协助", fields["需协助"])
 
 
 def project_path(name: str) -> Path:
@@ -597,13 +696,13 @@ def submit(args: argparse.Namespace) -> None:
         root = project_path(args.name if args.name is not None else path.stem)
         idea = path.read_text()
         if root in batch or root.exists():
-            raise ValueError(f"duplicate or existing project: {root.name}")
+            raise ValueError(f"项目名称重复或已存在: {root.name}")
         if not idea.strip():
             raise ValueError(f"empty idea: {path}")
         batch[root] = idea
     for root, idea in batch.items():
         prepare(root, idea, args.turns, new=True, limits=configure(root, args))
-        print(root.name, "submitted", flush=True)
+        print(root.name, "已提交", flush=True)
 
 
 def question_command(args: argparse.Namespace) -> None:
@@ -615,7 +714,7 @@ def question_command(args: argparse.Namespace) -> None:
     elif listing and args.name:
         roots = [project_path(args.name)]
         if not (roots[0] / "submitted").exists():
-            raise ValueError("unknown queue project")
+            raise ValueError("找不到队列项目")
     else:
         roots = sorted(p.parent for p in QUEUE.glob("*/submitted"))
     items: list[tuple[Path, sqlite3.Row]] = []
@@ -648,7 +747,7 @@ def question_command(args: argparse.Namespace) -> None:
     elif not args.sheet and args.id and args.text:
         answers = {args.id: args.text}
     else:
-        raise ValueError("provide ID and text or --import FILE")
+        raise ValueError("请提供问题 ID 与回答或 --import 文件")
     grouped: dict[Path, dict[str, str]] = {}
     missing = set(answers)
     for root, row in items:
@@ -675,20 +774,20 @@ def question_command(args: argparse.Namespace) -> None:
 def positive(value: str) -> int:
     number = int(value)
     if number < 1:
-        raise argparse.ArgumentTypeError("must be positive")
+        raise argparse.ArgumentTypeError("请提供正整数")
     return number
 
 
 def resource_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--tokens", type=int, help="total uncached input plus output (0 unlimited)")
-    parser.add_argument("--job-seconds", type=int, help="aggregate experiment time (0 unlimited)")
-    parser.add_argument("--consult-seconds", type=positive, help="estimated job time requiring director")
+    parser.add_argument("--tokens", type=int, help="累计非缓存输入加输出。0 表示不限")
+    parser.add_argument("--job-seconds", type=int, help="累计实验秒数。0 表示不限")
+    parser.add_argument("--consult-seconds", type=positive, help="需要主管评估的预计实验秒数")
     parser.add_argument("--cpus", type=float)
-    parser.add_argument("--memory", type=positive, help="MiB per container")
-    parser.add_argument("--disk", type=positive, help="project MiB")
-    parser.add_argument("--seconds", type=positive, help="job duration")
-    parser.add_argument("--session", type=positive, help="model session seconds")
-    parser.add_argument("--image", help="local research image")
+    parser.add_argument("--memory", type=positive, help="单个容器内存 MiB")
+    parser.add_argument("--disk", type=positive, help="项目磁盘 MiB")
+    parser.add_argument("--seconds", type=positive, help="单次实验秒数")
+    parser.add_argument("--session", type=positive, help="单次模型会话秒数")
+    parser.add_argument("--image", help="本地研究镜像")
 
 
 def configure(root: Path, args: argparse.Namespace) -> Limits:
@@ -696,30 +795,50 @@ def configure(root: Path, args: argparse.Namespace) -> Limits:
     changes = {k: v for k, v in vars(args).items() if k in vars(current) and v is not None}
     limits = replace(current, **changes)
     if not 0 < limits.cpus < float("inf"):
-        raise ValueError("cpus must be positive and finite")
+        raise ValueError("cpus 请提供正整数 and finite")
     if limits.tokens < 0 or limits.job_seconds < 0:
         raise ValueError("budgets must be nonnegative")
     return limits
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="本机自主研究队列与实验管理")
     commands = parser.add_subparsers(dest="command")
+    for command, help_text in (("start", "启动后台控制器"), ("restart", "重启并沿用原并发配置")):
+        sub = commands.add_parser(command, help=help_text)
+        sub.add_argument("--models", type=positive)
+        sub.add_argument("--jobs", type=positive)
+    commands.add_parser("stop", help="停止派发并等待在途工作结束")
+    logs = commands.add_parser("logs", help="查看控制器或单个项目日志")
+    logs.add_argument("name", nargs="?")
+    logs.add_argument("-f", "--follow", action="store_true")
+    logs.add_argument("-n", "--lines", type=positive, default=40)
     for command in ("run", "submit"):
-        sub = commands.add_parser(command)
+        sub = commands.add_parser(command, help="直接运行" if command == "run" else "批量提交研究方向")
         sub.add_argument("idea", type=Path, nargs="+" if command == "submit" else None)
         resource_flags(sub)
-        sub.add_argument("--turns", type=positive, default=10, help="total model turn cap")
+        sub.add_argument("--turns", type=positive, default=10, help="有效研究轮次上限")
         if command == "run":
             sub.add_argument("--project", type=Path)
         else:
             sub.add_argument("--name")
-    work = commands.add_parser("work", help="watch the project queue and run eligible work")
+    work = commands.add_parser("work", help="前台处理项目队列")
     work.add_argument("--models", type=positive, default=1)
     work.add_argument("--jobs", type=positive, default=1)
-    work.add_argument("--drain", action="store_true", help="exit when idle")
+    work.add_argument("--drain", action="store_true", help="空闲时退出")
     for command in ("status", "pause", "resume", "guide", "cancel"):
-        sub = commands.add_parser(command)
+        sub = commands.add_parser(
+            command,
+            help={
+                "status": "项目总览或详情",
+                "pause": "暂停项目",
+                "resume": "恢复或调整预算",
+                "guide": "追加指导",
+                "cancel": "取消指定实验",
+            }[command],
+        )
+        if command == "status":
+            sub.add_argument("--all", action="store_true", help="包括全部历史项目")
         sub.add_argument("name", nargs="?" if command == "status" else None)
         if command == "resume":
             resource_flags(sub)
@@ -728,17 +847,17 @@ def main() -> None:
             sub.add_argument("note")
         if command == "cancel":
             sub.add_argument("job")
-    listing = commands.add_parser("questions", help="list human questions or create a fresh Markdown sheet")
+    listing = commands.add_parser("questions", help="查看待答问题或导出答题单")
     listing.add_argument("name", nargs="?")
     listing.add_argument("--all", action="store_true")
     listing.add_argument("--export", type=Path)
-    answer = commands.add_parser("answer", help="answer one ID or import a Markdown sheet")
+    answer = commands.add_parser("answer", help="回答问题或导入答题单")
     answer.add_argument("id", nargs="?")
     answer.add_argument("text", nargs="?")
     answer.add_argument("--import", dest="sheet", type=Path)
     for sub in (listing, answer):
-        sub.add_argument("--project", type=Path, help="direct-run project directory")
-    stats = commands.add_parser("usage", help="show measured usage by turn, stage or role")
+        sub.add_argument("--project", type=Path, help="直接运行的项目目录")
+    stats = commands.add_parser("usage", help="按运行编号、阶段或角色统计资源")
     stats.add_argument("name", nargs="?")
     stats.add_argument("--project", type=Path)
     stats.add_argument("--by", choices=["turn", "stage", "role"], default="role")
@@ -749,10 +868,16 @@ def main() -> None:
     try:
         if not args.command:
             parser.print_help()
+        elif args.command in {"start", "restart", "stop"}:
+            controller.manage(args.command, getattr(args, "models", None), getattr(args, "jobs", None))
+        elif args.command == "logs":
+            if args.name and not (project_path(args.name) / "submitted").exists():
+                raise ValueError("项目不存在")
+            controller.logs(args.name, args.follow, args.lines)
         elif args.command == "usage":
             root = args.project or project_path(args.name)
             if not (root / "state.db").is_file():
-                raise ValueError("unknown project")
+                raise ValueError("找不到项目")
             with database(root) as db:
                 usage.report(db, root, args.by)
         elif args.command in {"questions", "answer"}:
@@ -763,11 +888,7 @@ def main() -> None:
         elif args.command == "work":
             schedule(QUEUE, watch=not args.drain, models=args.models, jobs=args.jobs)
         elif args.command == "status" and not args.name:
-            for path in sorted(QUEUE.glob("*/submitted")):
-                try:
-                    control(path.parent, "status", args)
-                except ERRORS as exc:
-                    print(path.parent.name, "unavailable", exc, file=sys.stderr)
+            overview(args.all)
         elif args.command == "submit":
             submit(args)
         else:
