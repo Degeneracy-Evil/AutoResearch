@@ -2,14 +2,18 @@
 
 import sqlite3
 
+import usage
+
 STAGES = {
-    "exploration": "Use the cheapest discriminating pilot first. Small samples, coarse bounds and negative findings are valid. Review only the scoped claim, do not demand publication-level controls.",
-    "research": "Test a mechanism or novel alternative against a fair baseline. Target the uncertainty identified in the pilot, assess practical benefit and check robustness where it changes a decision.",
+    "exploration": "Map prior work and isolate the uncertainty deciding whether to deepen. Try a discriminating pilot. Small samples, coarse bounds and negative findings are valid. Review only the scoped claim, do not demand publication-level controls.",
+    "research": "Pursue a new contribution. Invent methods, test mechanisms, seek counterexamples or compare competing routes against fair baselines. Target the uncertainty identified in the pilot, assess practical benefit and check robustness where it changes a decision.",
     "publication": "Seek reproducible evidence for publication. Check novelty, ablations, baselines, statistical uncertainty and replication. Identify remaining gaps.",
 }
 
 
 def setup(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS archive(
+        turn INTEGER PRIMARY KEY, intent TEXT, literature TEXT, open_questions TEXT, headline TEXT, final_report TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS directions(
         turn INTEGER PRIMARY KEY, stage TEXT, candidate TEXT, reset INTEGER, approved INTEGER)""")
 
@@ -34,16 +38,14 @@ def route(db: sqlite3.Connection, managed: bool = True) -> tuple[str, str]:
             return "director", "verdict"
         if not latest(db):
             return "director", "start"
-        if last and last["action"] == "consult":
-            return "director", "consult"
+        if last and last["action"] in {"consult", "assess"}:
+            return "director", last["action"]
         if last and last["role"] == "director" and last["action"] in {"wait", "park", "superseded"}:
             return "director", "replan"
         if len(rows) == 3 and all(
             r["action"] in {"retry", "continue", "revise", "retest"} or r["status"] for r in rows
         ):
             return "director", "stalled"
-        if last and db.execute("SELECT budget FROM project").fetchone()[0] - last["id"] == 3:
-            return "research", "wrap_up"
     return "research", "investigate"
 
 
@@ -51,7 +53,8 @@ def reserve(db: sqlite3.Connection) -> str:
     """A final review needs one additional director call. Do not strand an accepted result."""
     if not latest(db):
         return ""
-    budget, used = db.execute("SELECT budget,(SELECT coalesce(max(id),0) FROM turns) FROM project").fetchone()
+    budget = db.execute("SELECT budget FROM project").fetchone()[0]
+    used = usage.effective(db)
     if budget - used == 1 and route(db)[0] == "review":
         return "需预留评审和主管各一轮"
     return ""
@@ -67,6 +70,7 @@ def session(db: sqlite3.Connection, role: str) -> tuple[str | None, int]:
     ).fetchone()
     if (
         not row
+        or not db.execute("SELECT 1 FROM archive WHERE turn=?", (row["id"],)).fetchone()
         or not row["thread"]
         or row["partial"]
         or row["action"] in {"superseded", "interrupted", "resume_failed", "retry"}

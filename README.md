@@ -6,6 +6,8 @@
 
 使用专用账户，准备 Python 3.12、uv、Docker 和已登录的 Codex CLI。验收使用 Codex 0.180.0。工作目录为仓库根目录。
 
+主管、研究员和评审员统一使用 `--effort medium`，续接时也显式指定。模型由 Codex CLI 默认选择。
+
 ```bash
 codex login status
 docker version

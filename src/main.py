@@ -20,7 +20,17 @@ import direction
 import questions
 import usage
 from agents import SUMMARY, ResumeError, decide
-from evidence import brief, highlights, phase, refresh, responsibility, review_error, transcript, write_summary
+from evidence import (
+    brief,
+    highlights,
+    phase,
+    refresh,
+    responsibility,
+    review_error,
+    transcript,
+    write_intent,
+    write_summary,
+)
 from runner import Limits, cleanup, execute, freeze, publish, remove_session
 
 Agent = Callable[[str, str, Path], dict[str, Any]]
@@ -85,6 +95,7 @@ def prepare(root: Path, brief: str, limit: int, *, new: bool = False, limits: Li
         db.execute("UPDATE project SET budget=?", (limit,))
         db.execute("UPDATE project SET state='active',error='' WHERE state!='closed'")
         questions.sync_wait(db)
+        write_intent(db, root)
         write_summary(db, root)
     if new:
         (root / "submitted").touch()
@@ -124,8 +135,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
     with db:
         db.execute("BEGIN IMMEDIATE")
         info = project(db)
-        last = latest(db)
-        if info["state"] != "active" or (last and last["id"] >= info["budget"]):
+        if info["state"] != "active" or usage.effective(db) >= info["budget"]:
             return
         if usage.budget(db, Limits.load(root)) or direction.reserve(db):
             return
@@ -203,6 +213,17 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
             action, job = "superseded", None
             note = "New guidance received during session. Reconsider before acting. Original note: " + note
         else:
+            db.execute(
+                "INSERT INTO archive VALUES(?,?,?,?,?,?)",
+                (
+                    turn,
+                    reply.get("intent", ""),
+                    reply.get("literature", ""),
+                    reply.get("open_questions", ""),
+                    reply.get("headline", ""),
+                    reply.get("final_report", "") if action == "close" else "",
+                ),
+            )
             if role == "director":
                 direction.record(
                     db,
@@ -337,7 +358,7 @@ def pending(root: Path, db: sqlite3.Connection) -> str | None:
         return None
     if row and row["action"] == "queued":
         return "job"
-    if row and row["id"] >= info["budget"]:
+    if usage.effective(db) >= info["budget"]:
         return None
     return None if usage.budget(db, Limits.load(root)) or direction.reserve(db) else "model"
 
@@ -472,8 +493,8 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             if info["state"] == "closed":
                 raise ValueError("project is closed")
             if args.turns:
-                if args.turns < turn:
-                    raise ValueError(f"already used {turn} turns")
+                if args.turns < usage.effective(db):
+                    raise ValueError(f"already used {usage.effective(db)} turns")
                 db.execute("UPDATE project SET budget=?", (args.turns,))
             reset_recovery(db)
             configure(root, args).save(root)
@@ -491,10 +512,14 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             reset_recovery(db)
             db.execute("UPDATE project SET cancel=1,error=''")
         if command != "status":
+            write_intent(db, root)
             write_summary(db, root)
             info = project(db)
         fields = highlights(db, root, row)
-        print(f"{root.name}  {info['state']} · {phase(info, row)}  {turn}/{info['budget']} 轮", info["job"] or "")
+        print(
+            f"{root.name}  {info['state']} · {phase(db, info, row)}  {usage.effective(db)}/{info['budget']} 轮",
+            info["job"] or "",
+        )
         print(" ", responsibility(db, info, row), direction.reserve(db))
         counts, reason = questions.overview(db)
         print(" ", counts, brief(reason, 90))
@@ -503,7 +528,7 @@ def control(root: Path, command: str, args: argparse.Namespace) -> None:
             print(" ", usage.brief(db, limits), usage.budget(db, limits))
             if info["state"] != "closed":
                 used, elapsed = usage.spent(db)
-                remaining = [f"{max(0, info['budget'] - turn)} 轮"]
+                remaining = [f"{max(0, info['budget'] - usage.effective(db))} 轮"]
                 if limits.tokens:
                     remaining.append(f"{max(0, limits.tokens - used)} T")
                 if limits.job_seconds:
@@ -607,6 +632,7 @@ def question_command(args: argparse.Namespace) -> None:
             db.execute("BEGIN IMMEDIATE")
             count = questions.answer(db, batch)
             if count:
+                write_intent(db, root)
                 write_summary(db, root)
         print(root.name, "新增回答", count)
 

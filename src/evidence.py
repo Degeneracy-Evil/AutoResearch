@@ -19,6 +19,7 @@ def refresh(db: sqlite3.Connection, root: Path) -> None:
         if not db.in_transaction:
             db.execute("BEGIN IMMEDIATE")
         write_summary(db, root)
+        write_intent(db, root)
     library = root / "library"
     notes = library / "notes"
     notes.mkdir(exist_ok=True)
@@ -30,15 +31,21 @@ def refresh(db: sqlite3.Connection, root: Path) -> None:
             publish(version, current)
     if current:
         publish(library / "notebook.md", current)
+    for key in ("literature", "open_questions"):
+        entries = sections(db, key)
+        if entries:
+            publish(library / f"{key}.md", entries)
     guidance = db.execute("SELECT * FROM guidance ORDER BY id")
     index = [(root / "idea.md").read_text(), "## Guidance"]
     index.extend(f"After run-{g['after_turn']}: {g['note']}" for g in guidance)
     index.append("## Ledger")
     report = []
-    for row in db.execute("""SELECT t.id,t.role,t.action,t.note,t.status,d.refs,d.addresses
-                          FROM turns t LEFT JOIN decisions d ON d.turn=t.id ORDER BY t.id"""):
+    for row in db.execute("""SELECT t.id,t.role,t.action,t.note,t.status,d.refs,d.addresses,p.stage
+                          FROM turns t LEFT JOIN decisions d ON d.turn=t.id LEFT JOIN directions p ON p.turn=t.id ORDER BY t.id"""):
         turn = row["id"]
         title = f"## run-{turn} · {row['role']} · {row['action']}"
+        if row["stage"]:
+            title += f" · {row['stage']}"
         if row["status"] is not None:
             title += f" · exit {row['status']}"
         if row["addresses"] and row["action"] in {"experiment", "queued", "running"}:
@@ -59,7 +66,40 @@ def refresh(db: sqlite3.Connection, root: Path) -> None:
         ]
         if ideas:
             publish(root / "candidates.md", "\n".join(ideas) + "\n")
-    publish(root / "report.md", "\n\n".join(report) + "\n")
+    timeline = "\n\n".join(report) + "\n"
+    publish(root / "timeline.md", timeline)
+    target = root / "report.md"
+    final = db.execute("SELECT final_report FROM archive WHERE final_report!='' ORDER BY turn DESC LIMIT 1").fetchone()
+    if final:
+        if target.exists() and target.read_text() != final[0] and not (root / "report.legacy.md").exists():
+            publish(root / "report.legacy.md", target.read_bytes())
+        publish(target, final[0])
+    elif not direction.latest(db) and db.execute("SELECT 1 FROM turns WHERE role='research'").fetchone():
+        # Embedded two-role clients historically read the ledger here.
+        if not target.exists() or target.read_text().startswith("## run-"):
+            publish(target, timeline)
+
+
+def sections(db: sqlite3.Connection, key: str, since: int = 0) -> str:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive'").fetchone():
+        return ""
+    rows = db.execute("SELECT * FROM archive WHERE turn>? ORDER BY turn DESC", (since,))
+    entries = []
+    for row in rows:
+        if row[key]:
+            entries.append(f"## run-{row['turn']}\n\n{row[key]}")
+            if key != "literature":
+                break
+    return "\n\n".join(entries[::-1])
+
+
+def write_intent(db: sqlite3.Connection, root: Path) -> None:
+    library = root / "library"
+    library.mkdir(exist_ok=True)
+    entries = ["# Original brief", (root / "idea.md").read_text(), "# User guidance"]
+    entries.extend(f"After run-{r[0]}: {r[1]}" for r in db.execute("SELECT after_turn,note FROM guidance ORDER BY id"))
+    entries.extend(["# Director interpretation (inferred unless confirmed)", sections(db, "intent")])
+    publish(library / "intent.md", "\n\n".join(entries))
 
 
 def transcript(
@@ -102,15 +142,22 @@ def transcript(
             "resume": resume,
             "reason": reason,
             "stage": plan["stage"] if plan else "exploration",
-            "director": dict(plan) if plan else None,
+            "director": dict(plan) if plan and plan["turn"] > since else None,
             "budget": {
-                "turns_including_now": budget - turn + 1,
+                "turns_including_now": budget - usage.effective(db),
                 "uncached_plus_output_used": used,
                 "job_seconds_used": seconds,
                 "approved_seconds": approved,
                 "last_turns": usage.brief(db, limits),
             },
-            "goal": (root / "idea.md").read_text() if not resume else "(unchanged)",
+            "goal": (root / "idea.md").read_text()
+            if not resume or reason not in {"investigate", "audit"}
+            else "(unchanged)",
+            "archive_updates": {
+                key: sections(db, key, since)
+                for key in ("intent", "literature", "open_questions")
+                if resume or key != "literature" or reason != "investigate"
+            },
             "guidance": guidance,
             "human_questions": [
                 dict(q)
@@ -166,16 +213,25 @@ def requests(db: sqlite3.Connection) -> dict[str, Requirement]:
 
 
 def review_error(db: sqlite3.Connection, action: str, references: str) -> str:
-    if not supported(db, references):
-        return "Cite successful experiments using run-N references."
     cited = set(references.split(","))
+    survey = all(re.fullmatch(r"lit-[1-9][0-9]{0,17}", ref) for ref in cited)
+    if survey:
+        if db.execute("SELECT 1 FROM turns WHERE action='experiment'").fetchone() or not all(
+            db.execute("SELECT 1 FROM archive WHERE turn=? AND literature!=''", (ref[4:],)).fetchone() for ref in cited
+        ):
+            return "Literature-only claims require archived lit-N entries and no experiments."
+    elif not supported(db, references):
+        return "Cite successful experiments using run-N references."
     if action == "accept":
         last = db.execute("""SELECT t.action,d.refs FROM turns t LEFT JOIN decisions d ON t.id=d.turn
                             WHERE t.action NOT IN ('calling','interrupted','resume_failed') ORDER BY t.id DESC LIMIT 1""").fetchone()
         if not last or last["action"] != "review":
             return "A challenge is for discussion only. Address the objection before resubmission."
         if last["refs"] is not None:
-            cited.intersection_update(last["refs"].split(","))
+            submitted = set(last["refs"].split(","))
+            if survey and cited != submitted:
+                return "Audit the submitted literature references."
+            cited.intersection_update(submitted)
     for key, requirement in requests(db).items():
         if not cited.intersection(requirement["successful"]):
             return f"Cite a successful follow-up experiment explicitly addressing {key}, or challenge its design."
@@ -189,7 +245,7 @@ def latest_summary(db: sqlite3.Connection) -> dict[str, str]:
     return dict(json.loads(row[0])) if row else {}
 
 
-def phase(info: sqlite3.Row, row: sqlite3.Row | None) -> str:
+def phase(db: sqlite3.Connection, info: sqlite3.Row, row: sqlite3.Row | None) -> str:
     if info["error"]:
         return "异常暂停" if info["state"] == "paused" else "恢复中"
     if info["state"] == "waiting":
@@ -207,10 +263,11 @@ def phase(info: sqlite3.Row, row: sqlite3.Row | None) -> str:
         return "实验中"
     if action == "queued":
         return "实验排队"
-    if row["id"] >= info["budget"]:
+    if usage.effective(db) >= info["budget"]:
         return "预算用尽"
     return {
         "accept": "评审通过。待主管决策",
+        "assess": "待阶段评估",
         "consult": "待主管决策",
         "review": "待评审",
         "challenge": "异议待复核",
@@ -230,7 +287,7 @@ def responsibility(db: sqlite3.Connection, info: sqlite3.Row, row: sqlite3.Row |
     stage = plan["stage"] if plan else "exploration"
     if row and row["action"] in {"calling", "queued", "running"}:
         owner = row["role"] if row["action"] == "calling" else "Docker"
-    elif info["state"] == "active" and (not row or row["id"] < info["budget"]):
+    elif info["state"] == "active" and (not row or usage.effective(db) < info["budget"]):
         owner = direction.route(db)[0]
     else:
         owner = "—"
@@ -244,14 +301,14 @@ def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> d
     if not fields.get("研究问题"):
         fields["研究问题"] = (root / "idea.md").read_text()
     if not fields.get("进展"):
-        fields["进展"] = "尚未开展实验" if not row else "尚无模型摘要。详见 report.md"
+        fields["进展"] = "尚未开展实验" if not row else "尚无模型摘要。详见 timeline.md"
     if questions.unprocessed_answer(db):
         fields["进展"] = "已收到回答。待研究员结合新指导更新计划"
         fields.pop("需协助", None)
         fields.pop("下一步", None)
     plan = direction.latest(db)
     if plan:
-        fields["主管"] = plan["note"]
+        fields["主管"] = sections(db, "headline").partition("\n\n")[2] or plan["note"]
         if row and row["action"] in {"proceed", "pivot"}:
             fields["进展"] = "主管已确定本阶段目标"
             fields.pop("下一步", None)
@@ -287,14 +344,14 @@ def write_summary(db: sqlite3.Connection, root: Path) -> None:
     info = db.execute("SELECT * FROM project").fetchone()
     row = db.execute("SELECT id,role,action,status FROM turns ORDER BY id DESC LIMIT 1").fetchone()
     turn = row["id"] if row else 0
-    state = phase(info, row)
+    state = phase(db, info, row)
     fields = highlights(db, root, row)
     if state == "恢复中":
         fields["进展"] = f"run-{turn} 正在重新核对容器状态"
     if state == "预算用尽":
         fields["需协助"] = "继续研究需提高总轮数"
     if state == "异常暂停":
-        fields["需协助"] = brief(info["error"], 65) + "。排查后用 resume 恢复"
+        fields["需协助"] = info["error"] + "。排查后用 resume 恢复"
     if state == "已结题":
         fields["下一步"] = "已结题"
     counts, reason = questions.overview(db)
@@ -303,14 +360,7 @@ def write_summary(db: sqlite3.Connection, root: Path) -> None:
     limits = Limits.load(root)
     if info["state"] == "active" and (exhausted := usage.budget(db, limits) or direction.reserve(db)):
         fields["需协助"] = exhausted + "。用 resume 调整"
-    title = f"# {state} · {responsibility(db, info, row)} · {turn}/{info['budget']} 轮 · {counts}\n\n{usage.brief(db, limits)}"
+    title = f"# {state} · {responsibility(db, info, row)} · {usage.effective(db)}/{info['budget']} 轮 · {counts}\n\n{usage.brief(db, limits)}"
     values = {k: " ".join(fields[k].split()) for k in (*SUMMARY, "主管", "候选方向") if fields.get(k)}
     values.setdefault("需协助", "暂无")
-    if "主管" in values:
-        values["主管"] = brief(values["主管"], 68)
-    available = 499 - len(title) - sum(len(k) + 7 for k in values)
-    # Share unused space with longer fields before truncating any one of them.
-    for i, key in enumerate(sorted(values, key=lambda k: len(values[k]))):
-        values[key] = brief(values[key], available // (len(values) - i))
-        available -= len(values[key])
     publish(root / "summary.md", title + "".join(f"\n\n**{k}** {v}" for k, v in values.items()) + "\n")

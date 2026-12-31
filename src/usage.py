@@ -144,6 +144,13 @@ def job(db: sqlite3.Connection, folder: Path, turn: int) -> None:
     )
 
 
+def effective(db: sqlite3.Connection) -> int:
+    return int(
+        db.execute("""SELECT count(*) FROM turns
+        WHERE action NOT IN ('calling','interrupted','resume_failed')""").fetchone()[0]
+    )
+
+
 def available(db: sqlite3.Connection) -> bool:
     return db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is not None
 
@@ -239,6 +246,7 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
             )
             else "",
         )
+    print(f"有效研究 {effective(db)} 轮 · 调用记录 {len(all_rows)} 条")
     state = db.execute("SELECT state FROM project").fetchone()[0]
     end = max((r["ended"] or time() for r in all_rows), default=time()) if state == "closed" else time()
     print(
