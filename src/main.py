@@ -19,7 +19,7 @@ from uuid import uuid4
 import direction
 import questions
 import usage
-from agents import SUMMARY, ResumeError, decide
+from agents import SUMMARY, ResumeError, ServiceError, decide
 from evidence import (
     brief,
     highlights,
@@ -50,6 +50,8 @@ def schema(db: sqlite3.Connection) -> None:
     direction.setup(db)
     questions.setup(db)
     usage.setup(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS faults(
+        turn INTEGER PRIMARY KEY, category TEXT, attempt INTEGER, retry_at REAL)""")
     db.execute(
         "CREATE TABLE IF NOT EXISTS decisions (turn INTEGER PRIMARY KEY, refs TEXT, addresses TEXT, summary TEXT)"
     )
@@ -58,6 +60,7 @@ def schema(db: sqlite3.Connection) -> None:
 
 def reset_recovery(db: sqlite3.Connection) -> None:
     """Start a fresh reconciliation window without losing the previous errors."""
+    db.execute("UPDATE faults SET retry_at=NULL WHERE retry_at IS NOT NULL")
     if project(db)["error"]:
         db.execute("""INSERT OR REPLACE INTO recovery
                       SELECT turn,max(rowid),0 FROM failures WHERE turn=(SELECT max(id) FROM turns) GROUP BY turn""")
@@ -122,6 +125,7 @@ def recover(db: sqlite3.Connection, root: Path) -> None:
     with db:
         schema(db)
         if row and row["action"] == "calling":
+            db.execute("INSERT INTO faults VALUES(?,'控制器中断',1,NULL)", (row["id"],))
             usage.finish(db, root / f"run-{row['id']}", interrupted=True)
         db.execute("CREATE TABLE IF NOT EXISTS notebook (turn INTEGER PRIMARY KEY,body TEXT)")
         db.execute("UPDATE turns SET action='interrupted', note='Session interrupted' WHERE action='calling'")
@@ -154,15 +158,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
     assert turn is not None
     context = transcript(db, root, turn, resume=resume, since=since, reason=reason)
     actor = director if role == "director" and director else agent
-    try:
-        reply = actor(role, context, folder)
-    except ResumeError as exc:
-        with db:
-            usage.finish(db, folder)
-            db.execute("UPDATE turns SET action='resume_failed',note=? WHERE id=?", (str(exc), turn))
-            db.execute("INSERT INTO failures VALUES(?,datetime('now'),?)", (turn, str(exc)))
-        print(root, exc, "Starting fresh next turn", file=sys.stderr, flush=True)
-        return
+    reply = actor(role, context, folder)
     publish(folder / "action.json", json.dumps(reply, ensure_ascii=False, indent=2))
     action, note, command = reply["action"], reply["note"], reply.get("command", "")
     new = reply.get("questions", [])
@@ -177,6 +173,8 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
     addresses = ",".join(x.strip() for x in reply.get("addresses", "").split(","))
     rejected = False
     if action in {"accept", "review"} and (reason := review_error(db, action, refs)):
+        if actor is decide:
+            raise ValueError(reason)
         action = "revise" if role == "review" else "retry"
         note = reason
         rejected = True
@@ -197,7 +195,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
             action, command = "consult", ""
             note = f"Estimated {estimate}s. Decide on a cheaper pilot or approve this proposal. " + note
         elif len(command.encode()) > 45000 or "\0" in command:
-            action, note, command = "retry", "Use a short Bash entry point in /work.", ""
+            raise ValueError("Use a short Bash entry point in /work.")
         else:
             job = f"lab-{uuid4().hex}"
             if limits.job_seconds:
@@ -286,6 +284,33 @@ def experiment(db: sqlite3.Connection, root: Path, runner: Runner | None) -> Non
     print(root.name, turn, "exit", status, flush=True)
 
 
+def model_fault(db: sqlite3.Connection, root: Path, turn: int, exc: Exception) -> str:
+    if isinstance(exc, ResumeError):
+        category = "续接失败"
+    elif isinstance(exc, (ServiceError, TimeoutError, ConnectionError)):
+        category = "模型服务或网络"
+    elif isinstance(exc, ValueError):
+        category = "输出协议"
+    else:
+        category = "基础设施"
+    last = db.execute("SELECT attempt FROM faults WHERE turn=? AND retry_at IS NOT NULL", (turn - 1,)).fetchone()
+    attempt = last[0] + 1 if last else 1
+    retry = (
+        attempt <= 2
+        and not isinstance(exc, (FileNotFoundError, PermissionError, sqlite3.Error))
+        and "disk budget" not in str(exc)
+    )
+    delay = 5 * 2 ** (attempt - 1)
+    message = f"{category} · {exc}" + (f" · {delay}s 后重试" if retry else " · 已暂停")
+    db.execute("INSERT INTO faults VALUES(?,?,?,?)", (turn, category, attempt, time() + delay if retry else None))
+    usage.finish(db, root / f"run-{turn}")
+    action = "resume_failed" if isinstance(exc, ResumeError) else "interrupted"
+    db.execute("UPDATE turns SET action=?,note=? WHERE id=?", (action, message, turn))
+    if not retry:
+        db.execute("UPDATE project SET state='paused',error=?", (message,))
+    return message
+
+
 def step(root: Path, task: str, agent: Agent, runner: Runner | None, director: Agent | None) -> None:
     with database(root) as db:
         try:
@@ -300,16 +325,15 @@ def step(root: Path, task: str, agent: Agent, runner: Runner | None, director: A
         except ERRORS as exc:
             message = f"{type(exc).__name__}: {exc}"
             with db:
-                db.execute("INSERT INTO failures SELECT max(id),datetime('now'),? FROM turns", (message,))
+                db.execute("BEGIN IMMEDIATE")
                 row = latest(db)
                 if row and row["action"] == "calling":
-                    usage.finish(db, root / f"run-{row['id']}")
-                retrying = row and row["action"] == "running" and (root / f"run-{row['id']}/container.txt").exists()
-                if retrying:
+                    message = model_fault(db, root, row["id"], exc)
+                elif row and row["action"] == "running" and (root / f"run-{row['id']}/container.txt").exists():
                     db.execute("UPDATE project SET error=?", (message,))
                 else:
                     db.execute("UPDATE project SET state='paused', error=?", (message,))
-                db.execute("UPDATE turns SET action='interrupted',note=? WHERE action='calling'", (message,))
+                db.execute("INSERT INTO failures SELECT max(id),datetime('now'),? FROM turns", (message,))
             print(root, message, file=sys.stderr, flush=True)
         if task != "cleanup":
             refresh(db, root)
@@ -360,7 +384,11 @@ def pending(root: Path, db: sqlite3.Connection) -> str | None:
         return "job"
     if usage.effective(db) >= info["budget"]:
         return None
-    return None if usage.budget(db, Limits.load(root)) or direction.reserve(db) else "model"
+    if usage.budget(db, Limits.load(root)) or direction.reserve(db):
+        return None
+    if row and usage.retry_at(db, row["id"]) > time():
+        return "backoff"
+    return "model"
 
 
 def schedule(
@@ -418,6 +446,11 @@ def schedule(
                             if project(db)["state"] == "closed" and db.execute(
                                 "SELECT action FROM turns ORDER BY id DESC LIMIT 1"
                             ).fetchone()[0] in {"close", "accept"}:
+                                if (
+                                    not (root / "report.md").exists()
+                                    and db.execute("SELECT 1 FROM sqlite_master WHERE name='archive'").fetchone()
+                                ):
+                                    refresh(db, root)
                                 retired.add(root)
                                 del projects[root]
                                 continue
@@ -429,7 +462,9 @@ def schedule(
                         errors[root] = info["error"]
                     else:
                         errors.pop(root, None)
-                    if task == "reserved":
+                    if task == "backoff":
+                        reconciling = True
+                    elif task == "reserved":
                         reconciling = True
                         slots["job"] -= 1
                     elif task:

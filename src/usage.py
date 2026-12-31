@@ -105,7 +105,10 @@ def finish(db: sqlite3.Connection, folder: Path, *, interrupted: bool = False) -
     row = db.execute("SELECT * FROM calls WHERE turn=? AND ended IS NULL", (turn,)).fetchone()
     if not row:
         return
-    thread, totals, children = counters(folder / "events.jsonl")
+    try:
+        thread, totals, children = counters(folder / "events.jsonl")
+    except (KeyError, ValueError, TypeError):
+        thread, totals, children = None, {}, set()
     cpu, peak = sample(folder, "model")
     end = time()
     db.execute(
@@ -125,7 +128,10 @@ def finish(db: sqlite3.Connection, folder: Path, *, interrupted: bool = False) -
     if thread:
         add_tokens(db, turn, thread, totals)
         for child in children:
-            add_tokens(db, turn, child, child_usage(thread, child))
+            try:
+                add_tokens(db, turn, child, child_usage(thread, child))
+            except (KeyError, ValueError, TypeError, OSError):
+                db.execute("UPDATE calls SET partial=1 WHERE turn=?", (turn,))
 
 
 def duration(folder: Path) -> float | None:
@@ -142,6 +148,13 @@ def job(db: sqlite3.Connection, folder: Path, turn: int) -> None:
         """UPDATE calls SET job_seconds=?,job_cpu=?,job_peak=?,disk=?,ended=? WHERE turn=?""",
         (duration(folder), *sample(folder, "job"), disk_usage(folder.parent), time(), turn),
     )
+
+
+def retry_at(db: sqlite3.Connection, turn: int) -> float:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='faults'").fetchone():
+        return 0
+    row = db.execute("SELECT retry_at FROM faults WHERE turn=?", (turn,)).fetchone()
+    return row[0] if row and row[0] else 0.0
 
 
 def effective(db: sqlite3.Connection) -> int:
@@ -246,7 +259,11 @@ def report(db: sqlite3.Connection, root: Path, by: str) -> None:
             )
             else "",
         )
-    print(f"有效研究 {effective(db)} 轮 · 调用记录 {len(all_rows)} 条")
+    launches = sum((root / f"run-{row['turn']}" / "events.jsonl").exists() for row in all_rows)
+    print(f"有效研究 {effective(db)} 轮 · 调度 {len(all_rows)} 次 · Codex 调用记录 {launches} 条")
+    if by == "turn":
+        for row in db.execute("SELECT id,action,note FROM turns WHERE action IN ('interrupted','resume_failed')"):
+            print(f"run-{row[0]} {row[1]} · {row[2]}")
     state = db.execute("SELECT state FROM project").fetchone()[0]
     end = max((r["ended"] or time() for r in all_rows), default=time()) if state == "closed" else time()
     print(

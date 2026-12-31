@@ -133,6 +133,10 @@ SUMMARY = ("研究问题", "进展", "发现", "排除方案", "结论与可信�
 FIELDS = ("action", "note", "command", "memory", "references", "addresses", *SUMMARY)
 
 
+class ServiceError(RuntimeError):
+    """Codex could not complete a model request."""
+
+
 def invoke(command: list[str], prompt: str, work: Path, folder: Path) -> None:
     limits = Limits.load(folder.parent)
     with (
@@ -162,7 +166,13 @@ def invoke(command: list[str], prompt: str, work: Path, folder: Path) -> None:
                     except subprocess.TimeoutExpired:
                         continue
                 if proc.returncode:
-                    raise RuntimeError(f"Codex exited {proc.returncode}. See {folder}/agent.log")
+                    errors = [
+                        e.get("message", "") for e in usage.events(folder / "events.jsonl") if e["type"] == "error"
+                    ]
+                    detail = errors[-1][:300] if errors else f"See {folder}/agent.log"
+                    if any(term in detail.lower() for term in ("timeout", "timed out", "connect", "network")):
+                        detail += "。检查控制器网络和代理环境"
+                    raise ServiceError(f"Codex exited {proc.returncode}. {detail}")
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -267,12 +277,14 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
         ]
         try:
             invoke(command, prompt, work, folder)
-        except RuntimeError as exc:
+        except ServiceError as exc:
             if resume and not any(e["type"] == "turn.started" for e in usage.events(folder / "events.jsonl")):
                 raise ResumeError(str(exc)) from exc
             raise
         if resume and usage.counters(folder / "events.jsonl")[0] != resume:
             raise ResumeError("Codex returned a different thread")
+        if not (work / "reply.json").is_file():
+            raise ValueError("missing structured output")
         raw = (work / "reply.json").read_text()
         publish(folder / "reply.json", raw)
         result = json.loads(raw)

@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from time import time
 from typing import TypedDict
 
 import direction
@@ -257,6 +258,8 @@ def phase(db: sqlite3.Connection, info: sqlite3.Row, row: sqlite3.Row | None) ->
     if not row:
         return "待启动"
     action = row["action"]
+    if usage.retry_at(db, row["id"]) > time():
+        return "等待重试"
     if action == "calling":
         return {"director": "主管决策中", "review": "独立评审中", "research": "研究中"}[row["role"]]
     if action == "running":
@@ -346,6 +349,8 @@ def write_summary(db: sqlite3.Connection, root: Path) -> None:
     turn = row["id"] if row else 0
     state = phase(db, info, row)
     fields = highlights(db, root, row)
+    if state == "等待重试":
+        fields["进展"] = db.execute("SELECT note FROM turns WHERE id=?", (turn,)).fetchone()[0]
     if state == "恢复中":
         fields["进展"] = f"run-{turn} 正在重新核对容器状态"
     if state == "预算用尽":
