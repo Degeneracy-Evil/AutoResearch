@@ -106,8 +106,8 @@ Give context, options when useful, your judgment and recommendation. Use empty s
 inapplicable fields. Use kind blocking and action wait only when a decision, missing input or
 resource is indispensable and no useful independent work remains. Do not run a job while blocked.
 When there is a reasonable default, use kind optional with both recommendation and assumption.
+Pair optional questions with your normal action and continue independent work even without an answer.
 Use park only to shelve a stalled project without an actionable question for the user.
-Pair it with your normal action and continue independent work even if the user never responds.
 Do not park solely to await answers. Do not ask new questions at acceptance.
 Replan and update the notebook when answers arrive. If evidence independently settles an open
 question, put its exact ID and reason in resolutions[]. Do not infer the user's preferences.
@@ -123,7 +123,7 @@ in literature, then submit and accept only a literature claim citing those entri
 the archive run number). Check sources independently. Never use lit-N to support a new measurement.
 An earlier reviewer's revise or retest decision may additionally be cited for method context.
 Otherwise references may be empty. Only experiment has a nonempty command or addresses.
-Write a standalone concise project summary IN CHINESE in the seven Chinese fields. Aim for 300-500 Chinese characters overall, less for simple updates. Restate the original question. Prioritize actual key numbers and cite run-N
+Write a standalone concise project summary IN CHINESE in the seven Chinese fields. Aim for 300-500 Chinese characters overall, less for simple updates. Restate the original question. Prioritize key numbers and cite run-N or lit-N without long URLs
 in findings and conclusions. Include limitations, strength of evidence, failures and why, next plan,
 and anything requiring human action. 排除方案 means unsuccessful or ruled-out approaches with reasons.
 Never report unrun work as measured. Omit repetitive process
@@ -315,6 +315,8 @@ def decide(role: str, context: str, folder: Path) -> dict[str, Any]:
         or (result["action"] == "experiment" and result["estimate_seconds"] < 1)
     ):
         raise ValueError("invalid job estimate")
+    if result["action"] == "wait" and not any(q["kind"] == "blocking" for q in result["questions"]):
+        raise ValueError("wait requires a blocking question")
     if result["action"] not in choices or not result["note"].strip():
         raise ValueError("invalid action or empty note")
     if (result["action"] == "experiment") != bool(result.get("command", "").strip()):

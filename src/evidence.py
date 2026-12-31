@@ -309,7 +309,8 @@ def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> d
     if not fields.get("研究问题"):
         fields["研究问题"] = (root / "idea.md").read_text()
     if not fields.get("进展"):
-        fields["进展"] = "尚未开展实验" if not row else "尚无模型摘要。详见 timeline.md"
+        history = "timeline.md" if (root / "timeline.md").exists() else "report.md"
+        fields["进展"] = "尚未开展实验" if not row else f"尚无模型摘要。详见 {history}"
     if questions.unprocessed_answer(db):
         fields["进展"] = "已收到回答。待研究员结合新指导更新计划"
         fields.pop("需协助", None)
@@ -342,7 +343,7 @@ def highlights(db: sqlite3.Connection, root: Path, row: sqlite3.Row | None) -> d
         refs = db.execute(
             "SELECT d.refs FROM decisions d JOIN turns t ON t.id=d.turn WHERE t.action='accept' ORDER BY t.id DESC LIMIT 1"
         ).fetchone()
-        if refs and refs[0] and not re.search(r"run-\d+", fields["发现"]):
+        if refs and refs[0] and not re.search(r"(?:run|lit)-\d+", fields["发现"]):
             fields["发现"] = f"{refs[0]} · {fields['发现']}"
     return fields
 

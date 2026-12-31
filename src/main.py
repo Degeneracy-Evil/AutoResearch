@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import json
+import re
 import shutil
 import signal
 import sqlite3
@@ -230,7 +231,7 @@ def model(db: sqlite3.Connection, root: Path, agent: Agent, director: Agent | No
                 direction.record(
                     db,
                     turn,
-                    reply["stage"],
+                    reply["stage"] if action in {"proceed", "pivot"} else stage,
                     reply["candidate"],
                     reply["reset_researcher"] or action == "pivot",
                     reply["approved_seconds"] if action in {"proceed", "pivot"} else 0,
@@ -531,7 +532,7 @@ def run(
 
 
 def fit(text: str, width: int) -> str:
-    text = " ".join(text.split())
+    text = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", " ".join(text.split()))
     for i, ch in enumerate(text):
         width -= 2 if unicodedata.east_asian_width(ch) in "WF" else 1
         if width < 1:
@@ -585,6 +586,8 @@ def overview(show_all: bool) -> None:
                 detail = (
                     info["error"] or reason or help_needed or fields.get("发现") or fields.get("主管") or fields["进展"]
                 )
+                if state == "预算用尽" and not help_needed:
+                    detail = "提高总轮数后可继续。" + detail
                 if state == "等待重试" and row:
                     detail = db.execute("SELECT note FROM turns WHERE id=?", (row["id"],)).fetchone()[0]
                 rows.append((group, -(root / "state.db").stat().st_mtime, root.name, label, detail))
@@ -893,6 +896,8 @@ def main() -> None:
             submit(args)
         else:
             control(project_path(args.name), args.command, args)
+    except BlockingIOError:
+        parser.exit(1, "lab: 队列或项目已被其他进程锁定。请查看 lab status\n")
     except ERRORS as exc:
         parser.exit(1, f"lab: {exc}\n")
 

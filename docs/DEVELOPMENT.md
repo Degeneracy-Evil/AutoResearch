@@ -23,13 +23,13 @@ codex login status
 docker version
 docker build -t autoresearch:0.2 .
 name="co2-$(date +%Y%m%d-%H%M%S)"
-uv run python src/main.py submit examples/co2.md --name "$name" --turns 2 \
+uv run lab submit examples/co2.md --name "$name" --turns 2 \
   --cpus 2 --memory 3072 --disk 8192 --seconds 1200
-uv run python src/main.py work --drain
-uv run python src/main.py status "$name"
-uv run python src/main.py resume "$name" --turns 12
-uv run python src/main.py work --drain
-uv run python src/main.py usage "$name" --by turn
+uv run lab work --drain
+uv run lab status "$name"
+uv run lab resume "$name" --turns 12
+uv run lab work --drain
+uv run lab usage "$name" --by turn
 cat ".lab/projects/$name/summary.md"
 cat ".lab/projects/$name/report.md"
 ```
@@ -49,14 +49,14 @@ CO₂ 案例应重点核对每次预测能看到的数据、开发和留出期�
 ## 运行稳定性
 
 1. 同时提交长短两个项目，以 `work --models 1 --jobs 2` 启动。记录长实验容器 ID 和启动时间。长实验结束前，另一项目应能继续调用模型。
-2. 暂停长实验所属项目，强制终止验收控制器并重启。检查容器接管、旧轮次保留、预算连续和结算唯一性。暂停项目可收集在途结果。模型中断计一轮，不能覆盖新决策。
+2. 暂停长实验所属项目，强制终止验收控制器并重启。检查容器接管、旧轮次保留、预算连续和结算唯一性。暂停项目可收集在途结果。模型中断留存编号但不计有效轮次，不能覆盖新决策。
 3. 在研究和评审期间分别追加指导。旧决策应留档为 superseded。检查 park 可恢复。评审 accept 后追加指导应使主管无法按旧判断 close。
 4. 分别验证状态查询失败后的自动重查、丢失容器的处理、定向取消、超时、磁盘与输出超限。检查排队后修改工作区不会改变冻结的实验内容。故障不得计入成功证据。
 5. 核对各项目运行记录和残留容器。停机后重新执行 `work --drain`，确认已结题和已耗尽预算的项目未再派发。
 
 6. 针对 retest 分别回放旧证据、无关联的新实验、失败补测和异议。核对研究员和评审共同引用成功补测后才可结题。纯改稿允许复用旧证据。
 7. 让一个作业持续查询失败直至异常暂停，验证另一项目取得执行槽。重启后人工恢复，核对原作业 ID 和已用轮数。
-8. 常驻时批量提交项目，暂停、指导、调整总轮数并恢复。核对 status、中文摘要与 report.md 中的轮次和测量值。
+8. 常驻时批量提交项目，暂停、指导、调整总轮数并恢复。核对 status、中文摘要与 timeline.md 中的轮次和测量值。
 
 ## 决策、续接与计量
 
@@ -71,6 +71,12 @@ CO₂ 案例应重点核对每次预测能看到的数据、开发和留出期�
 - 重启控制器，检查问题 ID、角色与历史。用 Markdown 跨项目回答，检查同名导出保护、重复导入和多条阻塞问题逐条解除。人工暂停应保持。
 - 分别在模型调用和实验运行中回答，检查旧决定失效、原实验只结算一次。对照回答前后的研究笔记，确认实际方向变化。
 - 独立评审可提问。未答普通问题不影响结题。核对自行解决原因、归档状态和长期上下文。
+
+## v0.4 回放
+
+- 在私有目录复制项目，在副本中保留截至独立评审的证据，使用新线程重做主管决定。核对主管是否指出原问题和代理任务之间的差距、最有价值的短实验及停止理由。不要续接原项目的线程。
+- 对照一个答案已有可靠来源的窄问题。检查独立评审、报告引用及未解问题是否与证据相符。核对立项、assess 和 verdict 的不同权限。
+- 用不存在的本地镜像触发失败，观察退避、手动暂停、重启和异常暂停。检查 attempts、calls 和有效轮次。用独立队列验证重复启动、参数沿用、项目日志过滤及优雅停机。
 
 ## 交接
 
